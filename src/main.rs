@@ -6,7 +6,7 @@ mod storage;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use storage::engine::SearchEngine;
 
@@ -109,10 +109,16 @@ struct Session {
 impl Session {
     fn new() -> Self {
         let cfg = config::Config::default();
-        Self {
+        let session = Self {
             scan_path: PathBuf::from(cfg.scan_path),
             storage_path: PathBuf::from(cfg.storage_path),
+        };
+        if let Err(error) =
+            recover_interrupted_index_swap(&session.building_path(), &session.storage_path)
+        {
+            eprintln!("[ERROR] Could not recover previous index: {error}");
         }
+        session
     }
 
     /// Temporary location the new index is built in before it replaces the old one.
@@ -139,13 +145,18 @@ impl Session {
         }
 
         let mut engine = SearchEngine::new(&building, num_threads, memory_per_thread)?;
-        let (files, documents, errors) = {
+        let (files, documents, index_errors, scan_errors) = {
             let mut indexer = Indexer::new(&mut engine, commit_threshold);
-            scanner::scan_directory(&self.scan_path, &mut |path, content| {
+            let scan_stats = scanner::scan_directory(&self.scan_path, &mut |path, content| {
                 indexer.index_file(path, content);
             })?;
             indexer.flush();
-            (indexer.files, indexer.documents, indexer.errors)
+            (
+                indexer.files,
+                indexer.documents,
+                indexer.errors,
+                scan_stats.total_errors(),
+            )
         };
         engine.finish_indexing()?;
         drop(engine);
@@ -159,14 +170,13 @@ impl Session {
             .into());
         }
 
-        if self.storage_path.exists() {
-            fs::remove_dir_all(&self.storage_path)?;
-        }
-        fs::rename(&building, &self.storage_path)?;
+        replace_index_directory(&building, &self.storage_path)?;
 
         println!(
             "Indexed {} files ({} documents), {} errors",
-            files, documents, errors
+            files,
+            documents,
+            index_errors + scan_errors
         );
         Ok(())
     }
@@ -206,6 +216,107 @@ impl Session {
         );
         Ok(())
     }
+}
+
+/// Replaces the index while keeping a recoverable copy until installation succeeds.
+fn replace_index_directory(building: &Path, storage: &Path) -> io::Result<()> {
+    if !storage.exists() {
+        return fs::rename(building, storage);
+    }
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut backup_name = storage.as_os_str().to_os_string();
+    backup_name.push(format!(".previous-{}-{nonce}", std::process::id()));
+    let backup = PathBuf::from(backup_name);
+
+    fs::rename(storage, &backup)?;
+    if let Err(install_error) = fs::rename(building, storage) {
+        return match fs::rename(&backup, storage) {
+            Ok(()) => Err(install_error),
+            Err(restore_error) => Err(io::Error::new(
+                install_error.kind(),
+                format!(
+                    "could not install new index ({install_error}) or restore previous index ({restore_error}); previous index remains at {}",
+                    backup.display()
+                ),
+            )),
+        };
+    }
+
+    if let Err(error) = fs::remove_dir_all(&backup) {
+        eprintln!(
+            "[WARN] New index installed, but could not remove previous index at {}: {}",
+            backup.display(),
+            error
+        );
+    }
+    Ok(())
+}
+
+/// Recovers a swap interrupted after the previous index was moved aside.
+fn recover_interrupted_index_swap(building: &Path, storage: &Path) -> io::Result<bool> {
+    if storage.exists() {
+        return Ok(false);
+    }
+
+    let Some(backup) = latest_previous_index_path(storage)? else {
+        return Ok(false);
+    };
+
+    if building.exists() {
+        // The build directory is moved aside only after indexing has completed.
+        fs::rename(building, storage)?;
+        if let Err(error) = fs::remove_dir_all(&backup) {
+            eprintln!(
+                "[WARN] New index recovered, but previous index remains at {}: {}",
+                backup.display(),
+                error
+            );
+        }
+    } else {
+        fs::rename(backup, storage)?;
+    }
+    Ok(true)
+}
+
+fn latest_previous_index_path(storage: &Path) -> io::Result<Option<PathBuf>> {
+    let parent = storage
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(storage_name) = storage.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let prefix = format!("{storage_name}.previous-");
+
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(timestamp) = suffix
+            .rsplit('-')
+            .next()
+            .and_then(|part| part.parse::<u128>().ok())
+        else {
+            continue;
+        };
+        if entry.file_type()?.is_dir() {
+            candidates.push((timestamp, entry.path()));
+        }
+    }
+
+    Ok(candidates
+        .into_iter()
+        .max_by_key(|(timestamp, _)| *timestamp)
+        .map(|(_, path)| path))
 }
 
 fn print_help() {
@@ -280,5 +391,85 @@ fn main() -> AppResult<()> {
     match args[1].as_str() {
         "index" => session.index(),
         _ => session.search(&args[1..].join(" ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{recover_interrupted_index_swap, replace_index_directory};
+
+    #[test]
+    fn failed_index_install_restores_previous_index() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("gistfind-swap-test-{}-{nonce}", std::process::id()));
+        let storage = root.join("storage_data");
+        let building = root.join("storage_data.building");
+        fs::create_dir_all(&storage).unwrap();
+        fs::write(storage.join("marker"), "old index").unwrap();
+
+        assert!(replace_index_directory(&building, &storage).is_err());
+        assert_eq!(
+            fs::read_to_string(storage.join("marker")).unwrap(),
+            "old index"
+        );
+
+        fs::create_dir_all(&building).unwrap();
+        fs::write(building.join("marker"), "new index").unwrap();
+        replace_index_directory(&building, &storage).unwrap();
+        assert_eq!(
+            fs::read_to_string(storage.join("marker")).unwrap(),
+            "new index"
+        );
+        assert!(!building.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_index_swap_recovers_new_or_previous_index() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gistfind-recovery-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let storage = root.join("storage_data");
+        let building = root.join("storage_data.building");
+        let backup = root.join(format!(
+            "storage_data.previous-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&building).unwrap();
+        fs::write(building.join("marker"), "complete new index").unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("marker"), "previous index").unwrap();
+
+        assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
+        assert_eq!(
+            fs::read_to_string(storage.join("marker")).unwrap(),
+            "complete new index"
+        );
+        assert!(!backup.exists());
+
+        fs::remove_dir_all(&storage).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("marker"), "previous index").unwrap();
+        assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
+        assert_eq!(
+            fs::read_to_string(storage.join("marker")).unwrap(),
+            "previous index"
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

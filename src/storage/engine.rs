@@ -22,7 +22,11 @@ impl SearchEngine {
         Self::new(index_path, 1, 15_000_000)
     }
 
-    pub fn new<P: AsRef<Path>>(index_path: P, num_threads: usize, memory_per_thread: usize,) -> tantivy::Result<Self> {
+    pub fn new<P: AsRef<Path>>(
+        index_path: P,
+        num_threads: usize,
+        memory_per_thread: usize,
+    ) -> tantivy::Result<Self> {
         let fields = build_schema();
 
         std::fs::create_dir_all(&index_path)?;
@@ -78,7 +82,7 @@ impl SearchEngine {
 
     pub fn finish_indexing(&mut self) -> tantivy::Result<()> {
         if let Some(writer) = self.writer.take() {
-            let _ = writer.wait_merging_threads()?;
+            writer.wait_merging_threads()?;
         }
         Ok(())
     }

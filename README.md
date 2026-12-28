@@ -4,7 +4,7 @@ Local, privacy-first file search engine with semantic query understanding — wr
 
 Find files by what's *inside* them, not just by their name. Fully offline, no cloud, no telemetry — your files never leave your machine.
 
-> **Status: Alpha (v0.2.4)** — core indexing and search pipeline is functional and stable, but many planned features (PDF/DOCX support, background file watching, fuzzy search) are not implemented yet. Not ready for production use.
+> **Status: Alpha (v0.2.5)** — core indexing and search pipeline is functional and stable, but many planned features (PDF/DOCX support, background file watching, fuzzy search) are not implemented yet. Not ready for production use.
 
 ## Why GistFind
 

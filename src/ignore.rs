@@ -1,9 +1,12 @@
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 /// Name of the ignore file, looked up in the root of the scanned folder.
 pub const IGNORE_FILE_NAME: &str = ".gistignore";
+const MAX_IGNORE_RULES: usize = 4096;
+const MAX_IGNORE_RULE_BYTES: usize = 1024;
+const MAX_IGNORE_FILE_BYTES: usize = 1_000_000;
 
 /// One line of a `.gistignore` file.
 struct Rule {
@@ -28,8 +31,8 @@ impl IgnoreRules {
     /// A file that cannot be read is reported and treated as no rules.
     pub fn load(root: &Path) -> Self {
         let path = root.join(IGNORE_FILE_NAME);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
             Err(e) => {
                 eprintln!("[WARN] Can not read {}: {}", path.display(), e);
@@ -37,9 +40,42 @@ impl IgnoreRules {
             }
         };
 
-        let rules: Vec<Rule> = text.lines().filter_map(Rule::parse).collect();
+        let mut bytes = Vec::with_capacity(4096);
+        if let Err(e) = file
+            .by_ref()
+            .take((MAX_IGNORE_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+        {
+            eprintln!("[WARN] Can not read {}: {}", path.display(), e);
+            return Self::default();
+        }
+        if bytes.len() > MAX_IGNORE_FILE_BYTES {
+            eprintln!(
+                "[WARN] Ignoring {} because it exceeds the {} byte limit",
+                path.display(),
+                MAX_IGNORE_FILE_BYTES
+            );
+            return Self::default();
+        }
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("[WARN] Can not read {} as UTF-8: {}", path.display(), e);
+                return Self::default();
+            }
+        };
+
+        let rules: Vec<Rule> = text
+            .lines()
+            .take(MAX_IGNORE_RULES)
+            .filter_map(Rule::parse)
+            .collect();
         if !rules.is_empty() {
-            println!("Loaded {} ignore rules from {}", rules.len(), path.display());
+            println!(
+                "Loaded {} ignore rules from {}",
+                rules.len(),
+                path.display()
+            );
         }
         Self { rules }
     }
@@ -66,7 +102,7 @@ impl IgnoreRules {
 impl Rule {
     fn parse(line: &str) -> Option<Rule> {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || line.len() > MAX_IGNORE_RULE_BYTES {
             return None;
         }
 
@@ -100,29 +136,43 @@ impl Rule {
 /// Non-ASCII characters only match literally or through `**`, because `?`
 /// works on single bytes.
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => text.is_empty(),
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+    let mut pattern_pos = 0;
 
-        Some((b'*', rest)) if rest.first() == Some(&b'*') => {
-            // `**/` may also match zero directories, so skip the slash too.
-            let rest = &rest[1..];
-            let rest = if rest.first() == Some(&b'/') { &rest[1..] } else { rest };
-            (0..=text.len()).any(|i| glob_match(rest, &text[i..]))
+    while pattern_pos < pattern.len() {
+        let mut current = vec![false; text.len() + 1];
+        let token = pattern[pattern_pos];
+
+        if token == b'*' {
+            let crosses_slashes = pattern.get(pattern_pos + 1) == Some(&b'*');
+            pattern_pos += if crosses_slashes { 2 } else { 1 };
+            // `**/` can match zero directories, as in the previous matcher.
+            if crosses_slashes && pattern.get(pattern_pos) == Some(&b'/') {
+                pattern_pos += 1;
+            }
+
+            current[0] = previous[0];
+            for text_pos in 1..=text.len() {
+                current[text_pos] = previous[text_pos]
+                    || (current[text_pos - 1] && (crosses_slashes || text[text_pos - 1] != b'/'));
+            }
+        } else {
+            pattern_pos += 1;
+            for text_pos in 1..=text.len() {
+                current[text_pos] = previous[text_pos - 1]
+                    && if token == b'?' {
+                        text[text_pos - 1] != b'/'
+                    } else {
+                        token == text[text_pos - 1]
+                    };
+            }
         }
 
-        Some((b'*', rest)) => {
-            // Try every length, but never let the match cross a `/`.
-            (0..=text.len())
-                .take_while(|&i| i == 0 || text[i - 1] != b'/')
-                .any(|i| glob_match(rest, &text[i..]))
-        }
-
-        Some((b'?', rest)) => {
-            !text.is_empty() && text[0] != b'/' && glob_match(rest, &text[1..])
-        }
-
-        Some((&c, rest)) => !text.is_empty() && text[0] == c && glob_match(rest, &text[1..]),
+        previous = current;
     }
+
+    previous[text.len()]
 }
 
 #[cfg(test)]
@@ -158,10 +208,17 @@ mod tests {
     fn rules_parse_and_apply() {
         use super::{IgnoreRules, Rule};
         let rules = IgnoreRules {
-            rules: ["node_modules/", "*.log", "!keep.log", "/drafts", "# comment", ""]
-                .iter()
-                .filter_map(|l| Rule::parse(l))
-                .collect(),
+            rules: [
+                "node_modules/",
+                "*.log",
+                "!keep.log",
+                "/drafts",
+                "# comment",
+                "",
+            ]
+            .iter()
+            .filter_map(|l| Rule::parse(l))
+            .collect(),
         };
         assert!(rules.is_ignored("node_modules", true));
         assert!(!rules.is_ignored("node_modules", false));
@@ -169,5 +226,37 @@ mod tests {
         assert!(!rules.is_ignored("x/keep.log", false));
         assert!(rules.is_ignored("drafts", true));
         assert!(!rules.is_ignored("sub/drafts", true));
+    }
+
+    #[test]
+    fn many_wildcards_do_not_cause_exponential_matching() {
+        let pattern = format!("{}z", "*a".repeat(24));
+        assert!(!m(&pattern, &"a".repeat(48)));
+    }
+
+    #[test]
+    fn oversized_ignore_file_is_rejected_without_loading_it_all() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gistfind-ignore-limit-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(super::IGNORE_FILE_NAME),
+            vec![b'a'; super::MAX_IGNORE_FILE_BYTES + 1],
+        )
+        .unwrap();
+
+        let rules = super::IgnoreRules::load(&root);
+        assert!(!rules.is_ignored("a", false));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

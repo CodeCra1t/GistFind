@@ -8,16 +8,44 @@ use crate::ignore::IgnoreRules;
 /// Upper bound on the bytes read from one file in head-only mode and for the
 /// head part of log files. Keeps single huge lines from exhausting memory.
 const MAX_HEAD_BYTES: usize = 2_000_000;
+/// Bounds memory use when an input contains one enormous line.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Log tails are useful, but must have a fixed memory ceiling too.
+const MAX_TAIL_BYTES: usize = 2_000_000;
 
-/// Iterates over lines, replacing invalid UTF-8 instead of failing the whole file.
-fn lossy_lines<R: BufRead>(reader: R) -> impl Iterator<Item = io::Result<String>> {
-    reader.split(b'\n').map(|r| {
-        r.map(|bytes| {
-            String::from_utf8_lossy(&bytes)
-                .trim_end_matches('\r')
-                .to_string()
-        })
-    })
+/// Reads one line while retaining at most `max_bytes`; excess bytes are drained
+/// from the input so the next call still starts at the next line.
+fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut bytes = Vec::with_capacity(max_bytes.min(MAX_LINE_BYTES));
+    let mut read_any = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+
+        read_any = true;
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let consumed = newline.map_or(available.len(), |position| position + 1);
+        let content_len = newline.unwrap_or(consumed);
+        let retain = content_len.min(max_bytes.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&available[..retain]);
+        reader.consume(consumed);
+
+        if newline.is_some() {
+            break;
+        }
+    }
+
+    if !read_any {
+        return Ok(None);
+    }
+
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn read_safe_content(path: &Path) -> io::Result<String> {
@@ -31,38 +59,54 @@ fn read_safe_content(path: &Path) -> io::Result<String> {
 }
 
 fn read_head_only(path: &Path, limit: usize) -> io::Result<String> {
-    let reader = BufReader::new(File::open(path)?);
+    let mut reader = BufReader::new(File::open(path)?);
     let mut content = String::new();
 
-    for (i, line) in lossy_lines(reader).enumerate() {
-        if i >= limit || content.len() >= MAX_HEAD_BYTES {
+    for _ in 0..limit {
+        let remaining = MAX_HEAD_BYTES.saturating_sub(content.len());
+        if remaining == 0 {
             break;
         }
-        content.push_str(&line?);
-        content.push('\n');
+        let Some(line) = read_line_limited(&mut reader, remaining.min(MAX_LINE_BYTES))? else {
+            break;
+        };
+        content.push_str(&line);
+        if content.len() < MAX_HEAD_BYTES {
+            content.push('\n');
+        }
     }
     Ok(content)
 }
 
 fn read_head_and_tail(path: &Path, head_limit: usize, tail_limit: usize) -> io::Result<String> {
-    let reader = BufReader::new(File::open(path)?);
+    let mut reader = BufReader::new(File::open(path)?);
 
     let mut head: Vec<String> = Vec::new();
     let mut head_bytes = 0usize;
     let mut tail: VecDeque<String> = VecDeque::with_capacity(tail_limit);
+    let mut tail_bytes = 0usize;
     let mut skipped = 0usize;
 
-    for line in lossy_lines(reader) {
-        let line = line?;
-        if head.len() < head_limit && head_bytes + line.len() <= MAX_HEAD_BYTES {
+    while let Some(line) = read_line_limited(&mut reader, MAX_LINE_BYTES)? {
+        if head.len() < head_limit && head_bytes + line.len() < MAX_HEAD_BYTES {
             head_bytes += line.len();
             head.push(line);
         } else {
-            if tail.len() == tail_limit {
-                tail.pop_front();
+            let line_bytes = line.len() + 1;
+            while !tail.is_empty()
+                && (tail.len() >= tail_limit || tail_bytes + line_bytes > MAX_TAIL_BYTES)
+            {
+                if let Some(oldest) = tail.pop_front() {
+                    tail_bytes = tail_bytes.saturating_sub(oldest.len() + 1);
+                }
                 skipped += 1;
             }
-            tail.push_back(line);
+            if tail_limit > 0 && line_bytes <= MAX_TAIL_BYTES {
+                tail_bytes += line_bytes;
+                tail.push_back(line);
+            } else {
+                skipped += 1;
+            }
         }
     }
 
@@ -82,14 +126,30 @@ fn read_head_and_tail(path: &Path, head_limit: usize, tail_limit: usize) -> io::
     Ok(result)
 }
 
+/// Counts recoverable scan failures so the caller can include them in its summary.
+#[derive(Default, Debug)]
+pub struct ScanStats {
+    pub directory_errors: usize,
+    pub entry_errors: usize,
+    pub file_errors: usize,
+}
+
+impl ScanStats {
+    pub fn total_errors(&self) -> usize {
+        self.directory_errors + self.entry_errors + self.file_errors
+    }
+}
+
 /// Scans `root` recursively. Entries matched by `.gistignore` in `root` are skipped;
 /// ignored folders are not entered at all.
-pub fn scan_directory<F>(root: &Path, f: &mut F) -> io::Result<()>
+pub fn scan_directory<F>(root: &Path, f: &mut F) -> io::Result<ScanStats>
 where
     F: FnMut(&Path, &str),
 {
     let rules = IgnoreRules::load(root);
-    walk(root, root, &rules, f)
+    let mut stats = ScanStats::default();
+    walk(root, root, &rules, &mut stats, f)?;
+    Ok(stats)
 }
 
 /// Path of `path` relative to `root`, with `/` as separator on every platform.
@@ -102,7 +162,13 @@ fn relative_path(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-fn walk<F>(root: &Path, dir: &Path, rules: &IgnoreRules, f: &mut F) -> io::Result<()>
+fn walk<F>(
+    root: &Path,
+    dir: &Path,
+    rules: &IgnoreRules,
+    stats: &mut ScanStats,
+    f: &mut F,
+) -> io::Result<()>
 where
     F: FnMut(&Path, &str),
 {
@@ -110,6 +176,7 @@ where
         Ok(entries) => entries,
         Err(e) => {
             eprintln!("[WARN] Can not read directory {}: {}", dir.display(), e);
+            stats.directory_errors += 1;
             return Ok(());
         }
     };
@@ -119,6 +186,7 @@ where
             Ok(entry) => entry,
             Err(e) => {
                 eprintln!("[WARN] Bad directory entry in {}: {}", dir.display(), e);
+                stats.entry_errors += 1;
                 continue;
             }
         };
@@ -127,17 +195,15 @@ where
             Ok(t) => t,
             Err(e) => {
                 eprintln!("[WARN] Can not stat {}: {}", path.display(), e);
+                stats.entry_errors += 1;
                 continue;
             }
         };
 
-        // Symlinks: follow links to files, but never descend into linked
-        // directories, because a link back to an ancestor would loop forever.
+        // Do not follow symlinks: a link can point outside the scan root and
+        // unexpectedly pull unrelated or sensitive files into the index.
         let (is_dir, is_file) = if file_type.is_symlink() {
-            match fs::metadata(&path) {
-                Ok(meta) => (false, meta.is_file()),
-                Err(_) => (false, false), // broken link
-            }
+            (false, false)
         } else {
             (file_type.is_dir(), file_type.is_file())
         };
@@ -147,11 +213,14 @@ where
         }
 
         if is_dir {
-            walk(root, &path, rules, f)?;
+            walk(root, &path, rules, stats, f)?;
         } else if is_file && is_supported_file(&path) {
             match read_safe_content(&path) {
                 Ok(content) => f(&path, &content),
-                Err(e) => eprintln!("[WARN] Can not index file {}: {}", path.display(), e),
+                Err(e) => {
+                    eprintln!("[WARN] Can not index file {}: {}", path.display(), e);
+                    stats.file_errors += 1;
+                }
             }
         }
     }
@@ -163,5 +232,46 @@ fn is_supported_file(path: &Path) -> bool {
         matches!(ext, "txt" | "md" | "rs" | "json" | "toml" | "log")
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Cursor;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{read_line_limited, scan_directory};
+
+    #[test]
+    fn oversized_line_is_bounded_and_drained() {
+        let mut input = Cursor::new(format!("{}\nnext\r\n", "x".repeat(100_000)));
+
+        let first = read_line_limited(&mut input, 32).unwrap().unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(
+            read_line_limited(&mut input, 32).unwrap().as_deref(),
+            Some("next")
+        );
+        assert_eq!(read_line_limited(&mut input, 32).unwrap(), None);
+    }
+
+    #[test]
+    fn scan_reports_directory_read_errors() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gistfind-scan-error-test-{}-{nonce}.txt",
+            std::process::id()
+        ));
+        fs::write(&root, "not a directory").unwrap();
+
+        let stats = scan_directory(&root, &mut |_, _| {}).unwrap();
+        assert_eq!(stats.directory_errors, 1);
+        assert_eq!(stats.total_errors(), 1);
+
+        fs::remove_file(root).unwrap();
     }
 }
