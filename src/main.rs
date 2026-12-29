@@ -132,6 +132,20 @@ impl Session {
         if !self.scan_path.is_dir() {
             return Err(format!("not a folder: {}", self.scan_path.display()).into());
         }
+        if self.storage_path.exists() && !self.storage_path.is_dir() {
+            return Err(format!(
+                "storage path exists and is not a folder: {}",
+                self.storage_path.display()
+            )
+            .into());
+        }
+        if is_symlink_path(&self.storage_path) {
+            return Err(format!(
+                "refusing to replace symlink storage path: {}",
+                self.storage_path.display()
+            )
+            .into());
+        }
         println!("Scanning: {}", self.scan_path.display());
 
         let (num_threads, memory_per_thread) = config::calculate_writer_config();
@@ -140,16 +154,35 @@ impl Session {
         // Build into a separate folder and swap it in only after success, so a
         // failed or empty scan never destroys the existing index.
         let building = self.building_path();
+        if is_symlink_path(&building) {
+            return Err(format!(
+                "refusing to remove symlink build path: {}",
+                building.display()
+            )
+            .into());
+        }
         if building.exists() {
+            if !building.is_dir() {
+                return Err(format!(
+                    "build path exists and is not a folder: {}",
+                    building.display()
+                )
+                .into());
+            }
             fs::remove_dir_all(&building)?;
         }
 
         let mut engine = SearchEngine::new(&building, num_threads, memory_per_thread)?;
         let (files, documents, index_errors, scan_errors) = {
             let mut indexer = Indexer::new(&mut engine, commit_threshold);
-            let scan_stats = scanner::scan_directory(&self.scan_path, &mut |path, content| {
-                indexer.index_file(path, content);
-            })?;
+            let excluded = [self.storage_path.as_path(), building.as_path()];
+            let scan_stats = scanner::scan_directory_excluding(
+                &self.scan_path,
+                &excluded,
+                &mut |path, content| {
+                    indexer.index_file(path, content);
+                },
+            )?;
             indexer.flush();
             (
                 indexer.files,
@@ -169,14 +202,19 @@ impl Session {
             )
             .into());
         }
+        if documents == 0 || index_errors > 0 {
+            let _ = fs::remove_dir_all(&building);
+            return Err(format!(
+                "indexing failed with {index_errors} index error(s) ({documents} documents written from {files} files); existing index left unchanged"
+            )
+            .into());
+        }
 
         replace_index_directory(&building, &self.storage_path)?;
 
         println!(
             "Indexed {} files ({} documents), {} errors",
-            files,
-            documents,
-            index_errors + scan_errors
+            files, documents, scan_errors
         );
         Ok(())
     }
@@ -184,6 +222,13 @@ impl Session {
     fn search(&self, query: &str) -> AppResult<()> {
         if !self.storage_path.exists() {
             return Err("no index yet, run `index` first".into());
+        }
+        if !self.storage_path.is_dir() {
+            return Err(format!(
+                "storage path is not a folder: {}",
+                self.storage_path.display()
+            )
+            .into());
         }
         let engine = SearchEngine::open_for_search(&self.storage_path)?;
         let results = engine.search(query, 10)?;
@@ -218,8 +263,36 @@ impl Session {
     }
 }
 
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_valid_index_dir(path: &Path) -> bool {
+    path.is_dir()
+        && !is_symlink_path(path)
+        && path.join("meta.json").is_file()
+        && SearchEngine::open_for_search(path).is_ok()
+}
+
 /// Replaces the index while keeping a recoverable copy until installation succeeds.
 fn replace_index_directory(building: &Path, storage: &Path) -> io::Result<()> {
+    if !building.is_dir() || is_symlink_path(building) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("new index path is not a directory: {}", building.display()),
+        ));
+    }
+    if storage.exists() && (!storage.is_dir() || is_symlink_path(storage)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "existing storage path is not a regular directory: {}",
+                storage.display()
+            ),
+        ));
+    }
     if !storage.exists() {
         return fs::rename(building, storage);
     }
@@ -266,8 +339,8 @@ fn recover_interrupted_index_swap(building: &Path, storage: &Path) -> io::Result
         return Ok(false);
     };
 
-    if building.exists() {
-        // The build directory is moved aside only after indexing has completed.
+    if building.exists() && is_valid_index_dir(building) {
+        // Promote the build directory only when it holds a valid Tantivy index.
         fs::rename(building, storage)?;
         if let Err(error) = fs::remove_dir_all(&backup) {
             eprintln!(
@@ -277,6 +350,9 @@ fn recover_interrupted_index_swap(building: &Path, storage: &Path) -> io::Result
             );
         }
     } else {
+        if building.exists() && building.is_dir() && !is_symlink_path(building) {
+            let _ = fs::remove_dir_all(building);
+        }
         fs::rename(backup, storage)?;
     }
     Ok(true)
@@ -433,6 +509,7 @@ mod tests {
 
     #[test]
     fn interrupted_index_swap_recovers_new_or_previous_index() {
+        use super::SearchEngine;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -449,26 +526,54 @@ mod tests {
             "storage_data.previous-{}-{nonce}",
             std::process::id()
         ));
-        fs::create_dir_all(&building).unwrap();
-        fs::write(building.join("marker"), "complete new index").unwrap();
+        {
+            let mut engine = SearchEngine::new(&building, 1, 15_000_000).unwrap();
+            engine
+                .add_document("new.txt", "complete new index")
+                .unwrap();
+            engine.commit().unwrap();
+            engine.finish_indexing().unwrap();
+        }
         fs::create_dir_all(&backup).unwrap();
         fs::write(backup.join("marker"), "previous index").unwrap();
 
         assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
-        assert_eq!(
-            fs::read_to_string(storage.join("marker")).unwrap(),
-            "complete new index"
-        );
+        assert!(storage.join("meta.json").is_file());
         assert!(!backup.exists());
 
         fs::remove_dir_all(&storage).unwrap();
         fs::create_dir_all(&backup).unwrap();
         fs::write(backup.join("marker"), "previous index").unwrap();
+        // Incomplete building dir must be ignored/removed so backup is restored.
+        fs::create_dir_all(&building).unwrap();
+        fs::write(building.join("partial"), "broken").unwrap();
         assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
         assert_eq!(
             fs::read_to_string(storage.join("marker")).unwrap(),
             "previous index"
         );
+        assert!(!building.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replace_index_directory_rejects_regular_file_storage() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gistfind-replace-file-{}-{nonce}",
+            std::process::id()
+        ));
+        let storage = root.join("storage_data");
+        let building = root.join("storage_data.building");
+        fs::create_dir_all(&building).unwrap();
+        fs::write(&storage, "user data").unwrap();
+
+        assert!(replace_index_directory(&building, &storage).is_err());
+        assert_eq!(fs::read_to_string(&storage).unwrap(), "user data");
 
         fs::remove_dir_all(root).unwrap();
     }

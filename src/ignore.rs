@@ -65,11 +65,15 @@ impl IgnoreRules {
             }
         };
 
-        let rules: Vec<Rule> = text
-            .lines()
-            .take(MAX_IGNORE_RULES)
-            .filter_map(Rule::parse)
-            .collect();
+        let mut valid_rules = text.lines().filter_map(Rule::parse);
+        let rules: Vec<Rule> = valid_rules.by_ref().take(MAX_IGNORE_RULES).collect();
+        if valid_rules.next().is_some() {
+            eprintln!(
+                "[WARN] Truncating {} to the first {} valid rules",
+                path.display(),
+                MAX_IGNORE_RULES
+            );
+        }
         if !rules.is_empty() {
             println!(
                 "Loaded {} ignore rules from {}",
@@ -145,17 +149,34 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
         let token = pattern[pattern_pos];
 
         if token == b'*' {
-            let crosses_slashes = pattern.get(pattern_pos + 1) == Some(&b'*');
-            pattern_pos += if crosses_slashes { 2 } else { 1 };
-            // `**/` can match zero directories, as in the previous matcher.
-            if crosses_slashes && pattern.get(pattern_pos) == Some(&b'/') {
-                pattern_pos += 1;
-            }
+            let is_double_star = pattern.get(pattern_pos + 1) == Some(&b'*');
+            let is_double_star_slash =
+                is_double_star && pattern.get(pattern_pos + 2) == Some(&b'/');
+            pattern_pos += if is_double_star_slash {
+                3
+            } else if is_double_star {
+                2
+            } else {
+                1
+            };
 
-            current[0] = previous[0];
-            for text_pos in 1..=text.len() {
-                current[text_pos] = previous[text_pos]
-                    || (current[text_pos - 1] && (crosses_slashes || text[text_pos - 1] != b'/'));
+            if is_double_star_slash {
+                // `**/` matches zero directories (stay at current position) or
+                // one or more complete directories (end immediately after `/`).
+                let mut seen_prev = previous[0];
+                current[0] = previous[0];
+                for text_pos in 1..=text.len() {
+                    current[text_pos] =
+                        previous[text_pos] || (seen_prev && text[text_pos - 1] == b'/');
+                    seen_prev |= previous[text_pos];
+                }
+            } else {
+                current[0] = previous[0];
+                for text_pos in 1..=text.len() {
+                    current[text_pos] = previous[text_pos]
+                        || (current[text_pos - 1]
+                            && (is_double_star || text[text_pos - 1] != b'/'));
+                }
             }
         } else {
             pattern_pos += 1;
@@ -195,6 +216,13 @@ mod tests {
         assert!(m("**/*.tmp", "a/b/c.tmp"));
         assert!(m("**/*.tmp", "c.tmp"));
         assert!(m("docs/**", "docs/x/y.md"));
+        assert!(m("**/test.rs", "test.rs"));
+        assert!(m("**/test.rs", "a/b/test.rs"));
+        assert!(!m("**/test.rs", "mytest.rs"));
+        assert!(!m("**/test.rs", "a/mytest.rs"));
+        assert!(m("a/**/b", "a/b"));
+        assert!(m("a/**/b", "a/x/y/b"));
+        assert!(!m("a/**/b", "a/xb"));
     }
 
     #[test]

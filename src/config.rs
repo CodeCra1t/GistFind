@@ -19,7 +19,7 @@ const TANTIVY_MIN_MEMORY_PER_THREAD: usize = 15_000_000;
 const TANTIVY_MAX_THREADS: usize = 8;
 
 pub fn calculate_writer_config() -> (usize, usize) {
-    let mut sys = System::new_all();
+    let mut sys = System::new();
     sys.refresh_memory();
 
     let available_ram = sys.available_memory() as usize;

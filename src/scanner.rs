@@ -12,6 +12,8 @@ const MAX_HEAD_BYTES: usize = 2_000_000;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Log tails are useful, but must have a fixed memory ceiling too.
 const MAX_TAIL_BYTES: usize = 2_000_000;
+/// Prevents stack overflow on extremely deep directory trees or cycles.
+const MAX_WALK_DEPTH: usize = 64;
 
 /// Reads one line while retaining at most `max_bytes`; excess bytes are drained
 /// from the input so the next call still starts at the next line.
@@ -142,14 +144,66 @@ impl ScanStats {
 
 /// Scans `root` recursively. Entries matched by `.gistignore` in `root` are skipped;
 /// ignored folders are not entered at all.
+#[allow(dead_code)]
 pub fn scan_directory<F>(root: &Path, f: &mut F) -> io::Result<ScanStats>
 where
     F: FnMut(&Path, &str),
 {
+    scan_directory_excluding(root, &[], f)
+}
+
+/// Scans `root` recursively while also skipping any directory/path listed in
+/// `excluded` (such as the active index directory when scanning `.`).
+pub fn scan_directory_excluding<F>(
+    root: &Path,
+    excluded: &[&Path],
+    f: &mut F,
+) -> io::Result<ScanStats>
+where
+    F: FnMut(&Path, &str),
+{
     let rules = IgnoreRules::load(root);
+    let excluded_canonical: Vec<std::path::PathBuf> = excluded
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
     let mut stats = ScanStats::default();
-    walk(root, root, &rules, &mut stats, f)?;
+    walk(root, root, &rules, &excluded_canonical, 0, &mut stats, f)?;
     Ok(stats)
+}
+
+fn is_excluded(path: &Path, excluded_canonical: &[std::path::PathBuf]) -> bool {
+    if excluded_canonical.is_empty() {
+        return false;
+    }
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    if !excluded_canonical
+        .iter()
+        .any(|ex| ex.file_name() == Some(name))
+    {
+        return false;
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return excluded_canonical.contains(&canonical);
+    }
+    false
+}
+
+fn is_reparse_point_or_symlink(path: &Path, file_type: &fs::FileType) -> bool {
+    if file_type.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    if file_type.is_dir() {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        }
+    }
+    false
 }
 
 /// Path of `path` relative to `root`, with `/` as separator on every platform.
@@ -166,12 +220,24 @@ fn walk<F>(
     root: &Path,
     dir: &Path,
     rules: &IgnoreRules,
+    excluded_canonical: &[std::path::PathBuf],
+    depth: usize,
     stats: &mut ScanStats,
     f: &mut F,
 ) -> io::Result<()>
 where
     F: FnMut(&Path, &str),
 {
+    if depth > MAX_WALK_DEPTH {
+        eprintln!(
+            "[WARN] Skipping {} (max directory depth {} exceeded)",
+            dir.display(),
+            MAX_WALK_DEPTH
+        );
+        stats.directory_errors += 1;
+        return Ok(());
+    }
+
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -191,6 +257,9 @@ where
             }
         };
         let path = entry.path();
+        if is_excluded(&path, excluded_canonical) {
+            continue;
+        }
         let file_type = match entry.file_type() {
             Ok(t) => t,
             Err(e) => {
@@ -200,9 +269,10 @@ where
             }
         };
 
-        // Do not follow symlinks: a link can point outside the scan root and
-        // unexpectedly pull unrelated or sensitive files into the index.
-        let (is_dir, is_file) = if file_type.is_symlink() {
+        // Do not follow symlinks or Windows reparse points (junctions): a link
+        // can point outside the scan root and pull unrelated or sensitive files
+        // into the index or cause a directory cycle.
+        let (is_dir, is_file) = if is_reparse_point_or_symlink(&path, &file_type) {
             (false, false)
         } else {
             (file_type.is_dir(), file_type.is_file())
@@ -213,7 +283,7 @@ where
         }
 
         if is_dir {
-            walk(root, &path, rules, stats, f)?;
+            walk(root, &path, rules, excluded_canonical, depth + 1, stats, f)?;
         } else if is_file && is_supported_file(&path) {
             match read_safe_content(&path) {
                 Ok(content) => f(&path, &content),
@@ -229,7 +299,12 @@ where
 
 fn is_supported_file(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        matches!(ext, "txt" | "md" | "rs" | "json" | "toml" | "log")
+        ext.eq_ignore_ascii_case("txt")
+            || ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("rs")
+            || ext.eq_ignore_ascii_case("json")
+            || ext.eq_ignore_ascii_case("toml")
+            || ext.eq_ignore_ascii_case("log")
     } else {
         false
     }

@@ -16,10 +16,31 @@ pub struct SearchEngine {
 }
 
 impl SearchEngine {
-    /// Opens an existing index for searching. No writer is created, so the
-    /// writer settings do not matter here.
+    /// Opens an existing index for searching without creating or modifying files.
     pub fn open_for_search<P: AsRef<Path>>(index_path: P) -> tantivy::Result<Self> {
-        Self::new(index_path, 1, 15_000_000)
+        let dir = tantivy::directory::MmapDirectory::open(index_path)?;
+        let index = Index::open(dir)?;
+        let schema = index.schema();
+        let path = schema.get_field("path")?;
+        let content = schema.get_field("content")?;
+        let fields = IndexFields {
+            schema,
+            path,
+            content,
+        };
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::OnCommitWithDelay)
+            .try_into()?;
+
+        Ok(Self {
+            index,
+            fields,
+            writer: None,
+            reader,
+            num_threads: 1,
+            memory_per_thread: 15_000_000,
+        })
     }
 
     pub fn new<P: AsRef<Path>>(
@@ -88,6 +109,9 @@ impl SearchEngine {
     }
 
     pub fn search(&self, query_str: &str, limit: usize) -> tantivy::Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let searcher = self.reader.searcher();
         let query_parser = QueryParser::for_index(&self.index, vec![self.fields.content]);
 
@@ -98,7 +122,7 @@ impl SearchEngine {
         // Several chunks of one file can match, so over-fetch generously and
         // de-duplicate. Fetching only a few times `limit` could return fewer
         // distinct files than requested.
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(limit * 20))?;
+        let top_docs = searcher.search(&query, &TopDocs::with_limit(limit.saturating_mul(20)))?;
 
         let mut results: Vec<String> = Vec::new();
 
@@ -133,5 +157,63 @@ fn strip_chunk_suffix(path: &str) -> &str {
             }
         }
         None => path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{SearchEngine, strip_chunk_suffix};
+
+    #[test]
+    fn strip_chunk_suffix_only_strips_numeric_suffix() {
+        assert_eq!(strip_chunk_suffix("a/b.txt#chunk1"), "a/b.txt");
+        assert_eq!(strip_chunk_suffix("a/b.txt#chunk42"), "a/b.txt");
+        assert_eq!(strip_chunk_suffix("a/b.txt#chunk"), "a/b.txt#chunk");
+        assert_eq!(strip_chunk_suffix("a/b.txt#chunkx"), "a/b.txt#chunkx");
+        assert_eq!(strip_chunk_suffix("a/b.txt"), "a/b.txt");
+    }
+
+    #[test]
+    fn open_for_search_does_not_create_index_in_empty_dir() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gistfind-engine-readonly-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(SearchEngine::open_for_search(&dir).is_err());
+        assert!(!dir.join("meta.json").exists());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn search_limit_zero_returns_empty() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gistfind-engine-zero-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut engine = SearchEngine::new(&dir, 1, 15_000_000).unwrap();
+        engine.add_document("doc.txt", "hello world").unwrap();
+        engine.commit().unwrap();
+        engine.finish_indexing().unwrap();
+        drop(engine);
+
+        let reader = SearchEngine::open_for_search(&dir).unwrap();
+        assert!(reader.search("hello", 0).unwrap().is_empty());
+        assert_eq!(reader.search("hello", 1).unwrap(), vec!["doc.txt"]);
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
