@@ -173,12 +173,20 @@ impl Session {
         }
 
         let mut engine = SearchEngine::new(&building, num_threads, memory_per_thread)?;
+        let storage_name = self
+            .storage_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("storage_data");
+        let backup_prefix = format!("{storage_name}.previous-");
         let (files, documents, index_errors, scan_errors) = {
             let mut indexer = Indexer::new(&mut engine, commit_threshold);
             let excluded = [self.storage_path.as_path(), building.as_path()];
+            let prefixes = [backup_prefix.as_str()];
             let scan_stats = scanner::scan_directory_excluding(
                 &self.scan_path,
                 &excluded,
+                &prefixes,
                 &mut |path, content| {
                     indexer.index_file(path, content);
                 },
@@ -209,6 +217,13 @@ impl Session {
             )
             .into());
         }
+        if self.storage_path.exists() && scan_errors >= files {
+            let _ = fs::remove_dir_all(&building);
+            return Err(format!(
+                "mass read errors detected ({scan_errors} error(s) vs {files} indexed file(s)); existing index left unchanged"
+            )
+            .into());
+        }
 
         replace_index_directory(&building, &self.storage_path)?;
 
@@ -230,8 +245,20 @@ impl Session {
             )
             .into());
         }
-        let engine = SearchEngine::open_for_search(&self.storage_path)?;
-        let results = engine.search(query, 10)?;
+        let engine = match SearchEngine::open_for_search(&self.storage_path) {
+            Ok(engine) => engine,
+            Err(e) => {
+                log_technical_error("open_for_search", &e.to_string());
+                return Err(user_friendly_index_error(&e).into());
+            }
+        };
+        let results = match engine.search(query, 10) {
+            Ok(results) => results,
+            Err(e) => {
+                log_technical_error("search", &e.to_string());
+                return Err(user_friendly_index_error(&e).into());
+            }
+        };
 
         if results.is_empty() {
             println!("No matches found.");
@@ -263,10 +290,49 @@ impl Session {
     }
 }
 
+fn user_friendly_index_error(error: &tantivy::TantivyError) -> &'static str {
+    let msg = error.to_string();
+    if msg.contains("meta.json") || msg.contains("FileDoesNotExist") || msg.contains("corrupt") {
+        "index is missing or corrupted; run `index` to rebuild"
+    } else if msg.contains("SchemaError") || msg.contains("field") {
+        "index schema is incompatible; run `index` to rebuild"
+    } else {
+        "failed to access the index; run `index` to rebuild"
+    }
+}
+
+fn log_technical_error(context: &str, details: &str) {
+    let log_path = env::temp_dir().join("gistfind-diagnostics.log");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let sanitized = details.replace("\\\\?\\", "");
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = writeln!(file, "[{ts}] {context}: {sanitized}");
+    }
+}
+
 fn is_symlink_path(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_valid_index_dir(path: &Path) -> bool {
@@ -389,10 +455,14 @@ fn latest_previous_index_path(storage: &Path) -> io::Result<Option<PathBuf>> {
         }
     }
 
-    Ok(candidates
-        .into_iter()
-        .max_by_key(|(timestamp, _)| *timestamp)
-        .map(|(_, path)| path))
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_timestamp, path) in candidates {
+        if is_valid_index_dir(&path) {
+            return Ok(Some(path));
+        }
+        eprintln!("[WARN] Skipping invalid backup index at {}", path.display());
+    }
+    Ok(None)
 }
 
 fn print_help() {
@@ -406,44 +476,97 @@ fn print_help() {
     println!("  quit              exit");
 }
 
+const MAX_REPL_LINE_BYTES: usize = 64 * 1024;
+
+/// Reads one line from `reader` as raw bytes up to `MAX_REPL_LINE_BYTES`,
+/// draining any overflow up to `\n` so memory remains bounded.
+fn read_repl_line<R: BufRead>(reader: &mut R) -> io::Result<Option<Result<String, &'static str>>> {
+    let mut buf = Vec::with_capacity(256);
+    let mut read_any = false;
+    let mut truncated = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        read_any = true;
+        let newline = available.iter().position(|&b| b == b'\n');
+        let consumed = newline.map_or(available.len(), |pos| pos + 1);
+        let content_len = newline.unwrap_or(consumed);
+        let remaining = MAX_REPL_LINE_BYTES.saturating_sub(buf.len());
+        if remaining >= content_len {
+            buf.extend_from_slice(&available[..content_len]);
+        } else {
+            truncated = true;
+        }
+        reader.consume(consumed);
+        if newline.is_some() {
+            break;
+        }
+    }
+
+    if !read_any {
+        return Ok(None);
+    }
+    if truncated {
+        return Ok(Some(Err("input line exceeds maximum allowed length")));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => Ok(Some(Ok(text))),
+        Err(_) => Ok(Some(Err("input is not valid UTF-8; line skipped"))),
+    }
+}
+
 fn repl(session: &mut Session) -> AppResult<()> {
     print_help();
     println!("Scan folder: {}", session.scan_path.display());
 
     let stdin = io::stdin();
+    let mut locked = stdin.lock();
     loop {
         print!("gistfind> ");
         io::stdout().flush()?;
 
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 {
-            // End of input (Ctrl+D / Ctrl+Z).
-            println!();
-            break;
-        }
+        let line = match read_repl_line(&mut locked)? {
+            None => {
+                // End of input (Ctrl+D / Ctrl+Z).
+                println!();
+                break;
+            }
+            Some(Ok(text)) => text,
+            Some(Err(msg)) => {
+                eprintln!("Error: {msg}");
+                continue;
+            }
+        };
 
         let input = line.trim();
         if input.is_empty() {
             continue;
         }
 
-        // The first word decides whether this is a command. Anything that is not
-        // a command is a search query, so `find <query>` is available for
-        // queries that happen to equal a command name.
+        // Single-letter aliases only trigger when given with no arguments so
+        // queries like `i foo` or `s bar` are searched instead of executing a
+        // command. `find <query>` remains available for exact command words.
         let (word, arg) = input
             .split_once(char::is_whitespace)
             .map(|(w, a)| (w, a.trim()))
             .unwrap_or((input, ""));
 
-        let outcome = match word {
-            "q" | "quit" | "exit" => break,
-            "h" | "help" | "?" => {
+        let outcome = match (word, arg.is_empty()) {
+            ("q" | "quit" | "exit", true) => break,
+            ("h" | "help" | "?", true) => {
                 print_help();
                 Ok(())
             }
-            "i" | "index" => session.index(),
-            "s" | "scan" => session.set_scan_path(arg),
-            "find" if !arg.is_empty() => session.search(arg),
+            ("i" | "index", true) => session.index(),
+            ("s", true) => session.set_scan_path(""),
+            ("scan", _) => session.set_scan_path(arg),
+            ("find", false) => session.search(arg),
             _ => session.search(input),
         };
 
@@ -534,24 +657,29 @@ mod tests {
             engine.commit().unwrap();
             engine.finish_indexing().unwrap();
         }
-        fs::create_dir_all(&backup).unwrap();
-        fs::write(backup.join("marker"), "previous index").unwrap();
+        {
+            let mut engine = SearchEngine::new(&backup, 1, 15_000_000).unwrap();
+            engine.add_document("old.txt", "previous index").unwrap();
+            engine.commit().unwrap();
+            engine.finish_indexing().unwrap();
+        }
 
         assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
         assert!(storage.join("meta.json").is_file());
         assert!(!backup.exists());
 
         fs::remove_dir_all(&storage).unwrap();
-        fs::create_dir_all(&backup).unwrap();
-        fs::write(backup.join("marker"), "previous index").unwrap();
+        {
+            let mut engine = SearchEngine::new(&backup, 1, 15_000_000).unwrap();
+            engine.add_document("old.txt", "previous index").unwrap();
+            engine.commit().unwrap();
+            engine.finish_indexing().unwrap();
+        }
         // Incomplete building dir must be ignored/removed so backup is restored.
         fs::create_dir_all(&building).unwrap();
         fs::write(building.join("partial"), "broken").unwrap();
         assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
-        assert_eq!(
-            fs::read_to_string(storage.join("marker")).unwrap(),
-            "previous index"
-        );
+        assert!(storage.join("meta.json").is_file());
         assert!(!building.exists());
 
         fs::remove_dir_all(root).unwrap();

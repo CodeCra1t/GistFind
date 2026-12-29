@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -27,10 +28,35 @@ pub struct IgnoreRules {
 }
 
 impl IgnoreRules {
-    /// Reads `.gistignore` from the scan root. A missing file means no rules.
-    /// A file that cannot be read is reported and treated as no rules.
+    /// Reads `.gistignore` from `root`. A missing file means no rules.
+    /// Symlinks/reparse points and unreadable files are reported and treated as no rules.
     pub fn load(root: &Path) -> Self {
         let path = root.join(IGNORE_FILE_NAME);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    eprintln!("[WARN] Ignoring {} because it is a symlink", path.display());
+                    return Self::default();
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        eprintln!(
+                            "[WARN] Ignoring {} because it is a reparse point",
+                            path.display()
+                        );
+                        return Self::default();
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                eprintln!("[WARN] Can not inspect {}: {}", path.display(), e);
+                return Self::default();
+            }
+        }
         let mut file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
@@ -84,22 +110,44 @@ impl IgnoreRules {
         Self { rules }
     }
 
-    /// `relative` is the path below the scan root, using `/` as separator.
-    /// Later rules override earlier ones, as in `.gitignore`.
-    pub fn is_ignored(&self, relative: &str, is_dir: bool) -> bool {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// `relative` is the path below the directory containing this `.gistignore`,
+    /// using `/` as separator. Returns `Some(true)` if excluded, `Some(false)`
+    /// if explicitly re-included, or `None` if no rule matched.
+    pub fn match_override(&self, relative: &str, is_dir: bool) -> Option<bool> {
         let name = relative.rsplit('/').next().unwrap_or(relative);
-        let mut ignored = false;
+        let mut matched: Option<bool> = None;
+
+        #[cfg(windows)]
+        let name_cmp: Cow<'_, str> = Cow::Owned(name.to_lowercase());
+        #[cfg(not(windows))]
+        let name_cmp: Cow<'_, str> = Cow::Borrowed(name);
+
+        #[cfg(windows)]
+        let rel_cmp: Cow<'_, str> = Cow::Owned(relative.to_lowercase());
+        #[cfg(not(windows))]
+        let rel_cmp: Cow<'_, str> = Cow::Borrowed(relative);
 
         for rule in &self.rules {
             if rule.dir_only && !is_dir {
                 continue;
             }
-            let subject = if rule.anchored { relative } else { name };
+            let subject = if rule.anchored { &rel_cmp } else { &name_cmp };
             if glob_match(rule.pattern.as_bytes(), subject.as_bytes()) {
-                ignored = !rule.negated;
+                matched = Some(!rule.negated);
             }
         }
-        ignored
+        matched
+    }
+
+    /// `relative` is the path below the scan root, using `/` as separator.
+    /// Later rules override earlier ones, as in `.gitignore`.
+    #[cfg(test)]
+    pub fn is_ignored(&self, relative: &str, is_dir: bool) -> bool {
+        self.match_override(relative, is_dir).unwrap_or(false)
     }
 }
 
@@ -118,7 +166,11 @@ impl Rule {
         let line = line.trim_end_matches('/');
         // A `/` anywhere (including a leading one) anchors the pattern to the root.
         let anchored = line.contains('/');
-        let pattern = line.trim_start_matches('/').to_string();
+        let raw_pattern = line.trim_start_matches('/');
+        #[cfg(windows)]
+        let pattern = raw_pattern.to_lowercase();
+        #[cfg(not(windows))]
+        let pattern = raw_pattern.to_string();
 
         if pattern.is_empty() {
             return None;

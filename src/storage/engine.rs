@@ -1,4 +1,5 @@
 use super::scheme::{IndexFields, build_schema};
+use std::collections::HashSet;
 use std::path::Path;
 use tantivy::collector::TopDocs;
 use tantivy::doc;
@@ -119,25 +120,37 @@ impl SearchEngine {
         // must not turn into a hard error.
         let (query, _parse_errors) = query_parser.parse_query_lenient(query_str);
 
-        // Several chunks of one file can match, so over-fetch generously and
-        // de-duplicate. Fetching only a few times `limit` could return fewer
-        // distinct files than requested.
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(limit.saturating_mul(20)))?;
+        // Adaptive over-fetch: several chunks of one large file can match with
+        // higher scores than other files, so grow the TopDocs window up to a
+        // bounded ceiling until `limit` distinct files are collected.
+        let mut fetch_limit = limit.saturating_mul(20).max(200);
+        let max_fetch = limit.saturating_mul(500).max(5_000);
+        let mut results: Vec<String> = Vec::with_capacity(limit);
+        let mut seen: HashSet<String> = HashSet::with_capacity(limit);
 
-        let mut results: Vec<String> = Vec::new();
+        loop {
+            let top_docs = searcher.search(&query, &TopDocs::with_limit(fetch_limit))?;
+            results.clear();
+            seen.clear();
 
-        for (_score, doc_address) in top_docs {
-            let retrieved_doc: TantivyDocument = searcher.doc(doc_address)?;
+            for (_score, doc_address) in &top_docs {
+                let retrieved_doc: TantivyDocument = searcher.doc(*doc_address)?;
 
-            if let Some(OwnedValue::Str(path_str)) = retrieved_doc.get_first(self.fields.path) {
-                let file_path = strip_chunk_suffix(path_str).to_string();
-                if !results.contains(&file_path) {
-                    results.push(file_path);
-                    if results.len() == limit {
-                        break;
+                if let Some(OwnedValue::Str(path_str)) = retrieved_doc.get_first(self.fields.path) {
+                    let file_path = strip_chunk_suffix(path_str).to_string();
+                    if seen.insert(file_path.clone()) {
+                        results.push(file_path);
+                        if results.len() == limit {
+                            return Ok(results);
+                        }
                     }
                 }
             }
+
+            if top_docs.len() < fetch_limit || fetch_limit >= max_fetch {
+                break;
+            }
+            fetch_limit = fetch_limit.saturating_mul(2).min(max_fetch);
         }
 
         Ok(results)
@@ -213,6 +226,42 @@ mod tests {
         let reader = SearchEngine::open_for_search(&dir).unwrap();
         assert!(reader.search("hello", 0).unwrap().is_empty());
         assert_eq!(reader.search("hello", 1).unwrap(), vec!["doc.txt"]);
+        drop(reader);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn adaptive_top_docs_deduplicates_beyond_initial_window() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gistfind-engine-adaptive-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut engine = SearchEngine::new(&dir, 1, 15_000_000).unwrap();
+        // Add 250 chunks of one file with higher term frequency than the second file.
+        for i in 1..=250 {
+            engine
+                .add_document(
+                    &format!("big.log#chunk{i}"),
+                    "target target target target target",
+                )
+                .unwrap();
+        }
+        engine.add_document("other.txt", "target").unwrap();
+        engine.commit().unwrap();
+        engine.finish_indexing().unwrap();
+        drop(engine);
+
+        let reader = SearchEngine::open_for_search(&dir).unwrap();
+        let results = reader.search("target", 2).unwrap();
+        assert_eq!(results.len(), 2, "got: {results:?}");
+        assert!(results.contains(&"big.log".to_string()));
+        assert!(results.contains(&"other.txt".to_string()));
+        drop(reader);
 
         fs::remove_dir_all(dir).unwrap();
     }

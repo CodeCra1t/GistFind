@@ -22,7 +22,7 @@ pub fn calculate_writer_config() -> (usize, usize) {
     let mut sys = System::new();
     sys.refresh_memory();
 
-    let available_ram = sys.available_memory() as usize;
+    let available_ram = usize::try_from(sys.available_memory()).unwrap_or(usize::MAX);
     let budget_total = (available_ram / 10).clamp(200_000_000, 2_000_000_000);
     let raw_threads = thread::available_parallelism()
         .map(|n| n.get())

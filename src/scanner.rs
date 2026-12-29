@@ -149,27 +149,83 @@ pub fn scan_directory<F>(root: &Path, f: &mut F) -> io::Result<ScanStats>
 where
     F: FnMut(&Path, &str),
 {
-    scan_directory_excluding(root, &[], f)
+    scan_directory_excluding(root, &[], &[], f)
 }
 
-/// Scans `root` recursively while also skipping any directory/path listed in
-/// `excluded` (such as the active index directory when scanning `.`).
+/// Scans `root` recursively while skipping any directory/path listed in
+/// `excluded` and any directory whose name starts with one of
+/// `excluded_dir_prefixes` (such as `storage_data.previous-`).
+/// Supports hierarchical `.gistignore` files in `root` and subdirectories.
 pub fn scan_directory_excluding<F>(
     root: &Path,
     excluded: &[&Path],
+    excluded_dir_prefixes: &[&str],
     f: &mut F,
 ) -> io::Result<ScanStats>
 where
     F: FnMut(&Path, &str),
 {
-    let rules = IgnoreRules::load(root);
+    let mut rule_stack: Vec<(String, IgnoreRules)> = Vec::new();
+    let root_rules = IgnoreRules::load(root);
+    if !root_rules.is_empty() {
+        rule_stack.push((String::new(), root_rules));
+    }
     let excluded_canonical: Vec<std::path::PathBuf> = excluded
         .iter()
         .filter_map(|p| fs::canonicalize(p).ok())
         .collect();
     let mut stats = ScanStats::default();
-    walk(root, root, &rules, &excluded_canonical, 0, &mut stats, f)?;
+    walk(
+        root,
+        root,
+        &mut rule_stack,
+        &excluded_canonical,
+        excluded_dir_prefixes,
+        0,
+        &mut stats,
+        f,
+    )?;
     Ok(stats)
+}
+
+fn is_ignored_by_stack(stack: &[(String, IgnoreRules)], relative: &str, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for (prefix, rules) in stack {
+        let local_rel = if prefix.is_empty() {
+            relative
+        } else if let Some(rest) = relative
+            .strip_prefix(prefix.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            rest
+        } else {
+            continue;
+        };
+        if let Some(decision) = rules.match_override(local_rel, is_dir) {
+            ignored = decision;
+        }
+    }
+    ignored
+}
+
+fn is_excluded_dir_prefix(path: &Path, prefixes: &[&str]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        let lower = name.to_lowercase();
+        prefixes
+            .iter()
+            .any(|p| lower.starts_with(&p.to_lowercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        prefixes.iter().any(|p| name.starts_with(p))
+    }
 }
 
 fn is_excluded(path: &Path, excluded_canonical: &[std::path::PathBuf]) -> bool {
@@ -216,11 +272,13 @@ fn relative_path(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk<F>(
     root: &Path,
     dir: &Path,
-    rules: &IgnoreRules,
+    rule_stack: &mut Vec<(String, IgnoreRules)>,
     excluded_canonical: &[std::path::PathBuf],
+    excluded_dir_prefixes: &[&str],
     depth: usize,
     stats: &mut ScanStats,
     f: &mut F,
@@ -257,9 +315,6 @@ where
             }
         };
         let path = entry.path();
-        if is_excluded(&path, excluded_canonical) {
-            continue;
-        }
         let file_type = match entry.file_type() {
             Ok(t) => t,
             Err(e) => {
@@ -278,12 +333,40 @@ where
             (file_type.is_dir(), file_type.is_file())
         };
 
-        if rules.is_ignored(&relative_path(root, &path), is_dir) {
+        if is_dir
+            && (is_excluded(&path, excluded_canonical)
+                || is_excluded_dir_prefix(&path, excluded_dir_prefixes))
+        {
+            continue;
+        }
+        if !is_dir && is_excluded(&path, excluded_canonical) {
+            continue;
+        }
+
+        let rel = relative_path(root, &path);
+        if is_ignored_by_stack(rule_stack, &rel, is_dir) {
             continue;
         }
 
         if is_dir {
-            walk(root, &path, rules, excluded_canonical, depth + 1, stats, f)?;
+            let nested_rules = IgnoreRules::load(&path);
+            let pushed = !nested_rules.is_empty();
+            if pushed {
+                rule_stack.push((rel, nested_rules));
+            }
+            walk(
+                root,
+                &path,
+                rule_stack,
+                excluded_canonical,
+                excluded_dir_prefixes,
+                depth + 1,
+                stats,
+                f,
+            )?;
+            if pushed {
+                rule_stack.pop();
+            }
         } else if is_file && is_supported_file(&path) {
             match read_safe_content(&path) {
                 Ok(content) => f(&path, &content),
