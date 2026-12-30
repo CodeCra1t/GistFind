@@ -1,10 +1,10 @@
 # GistFind
 
-Local, privacy-first file search engine with semantic query understanding — written in Rust.
+Local full-text file search with Tantivy — written in Rust.
 
 Find files by what's *inside* them, not just by their name. Fully offline, no cloud, no telemetry — your files never leave your machine.
 
-> **Status: Alpha (v0.2.7)** — core indexing and search pipeline is functional and stable, but many planned features (PDF/DOCX support, background file watching, fuzzy search) are not implemented yet. Not ready for production use.
+> **Status: Alpha (v0.2.8)** — core indexing and search pipeline is under test, but many planned features (PDF/DOCX support, background file watching, fuzzy search) are not implemented yet. Not ready for production use.
 
 ## Why GistFind
 
@@ -68,7 +68,7 @@ Anything else is a search query. The scan folder changed with `scan` lasts only 
 
 ### Ignoring files: `.gistignore`
 
-Put a file named `.gistignore` in the root of the folder you scan. Its rules work like `.gitignore`:
+Put a file named `.gistignore` in the root of the folder you scan. The supported subset is shown below.
 
 ```text
 # comments and empty lines are skipped
@@ -79,7 +79,7 @@ docs/private/**      everything under docs/private
 !keep.log            re-include a file excluded by an earlier rule
 ```
 
-Ignored folders are not entered at all, so they cost no reading time. Only the `.gistignore` in the scan root is read; nested ones are not supported yet.
+Ignored folders are not entered at all, so they cost no reading time. Nested .gistignore files apply within their directory.
 
 One-shot commands also work:
 
@@ -109,3 +109,16 @@ Licensed under the [MIT License](LICENSE).
 ## Author
 
 Built solo by CodeCra1t, as a personal tool
+
+## 0.2.8 storage and compatibility
+
+Use Rust 1.89 or later for file locking. Run from a private working directory on a local filesystem.
+Only one CLI session may use a working directory at a time. Existing 0.2.7 indexes can be read and rebuilt.
+A rebuild keeps the previous index. Failed builds may also retain indexed data. Protect these directories like
+the source and review their disk usage. If the active directory is missing, startup checks previous indexes.
+A corrupt active index requires manual review. Move to a clean working directory to rebuild.
+Search results are snapshots. Rebuild after edits and moves. Queries over 4096 bytes are rejected.
+Logs sample up to 2 MB at each end. Other files use the first 2 MB. Lines retain at most 64 KiB.
+Invalid UTF-8 in documents can be replaced. There is no automatic secret detection.
+Ignore files require UTF-8, forward slashes, at most 1,000,000 bytes, 4096 rules and 1024 bytes per rule.
+A rule read failure or a reported scan error aborts publication. An empty scan retains the previous index.

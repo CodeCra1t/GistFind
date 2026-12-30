@@ -50,6 +50,34 @@ fn read_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+pub(crate) fn open_input(path: &Path) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000);
+    }
+    let f = options.open(path)?;
+    let m = f.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("Reparse point refused"));
+        }
+    }
+    if !m.is_file() || crate::is_symlink_path(path) {
+        return Err(io::Error::other("Unexpected file type"));
+    }
+    Ok(f)
+}
+
 fn read_safe_content(path: &Path) -> io::Result<String> {
     let is_log = path.extension().and_then(|s| s.to_str()) == Some("log");
 
@@ -61,7 +89,10 @@ fn read_safe_content(path: &Path) -> io::Result<String> {
 }
 
 fn read_head_only(path: &Path, limit: usize) -> io::Result<String> {
-    let mut reader = BufReader::new(File::open(path)?);
+    let mut reader = BufReader::new(std::io::Read::take(
+        open_input(path)?,
+        MAX_HEAD_BYTES as u64,
+    ));
     let mut content = String::new();
 
     for _ in 0..limit {
@@ -81,7 +112,23 @@ fn read_head_only(path: &Path, limit: usize) -> io::Result<String> {
 }
 
 fn read_head_and_tail(path: &Path, head_limit: usize, tail_limit: usize) -> io::Result<String> {
-    let mut reader = BufReader::new(File::open(path)?);
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = open_input(path)?;
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_HEAD_BYTES as u64)
+        .read_to_end(&mut bytes)?;
+    let start = size
+        .saturating_sub(MAX_TAIL_BYTES as u64)
+        .max(bytes.len() as u64);
+    if start > bytes.len() as u64 {
+        bytes.push(b'\n');
+        eprintln!("[WARN] log middle omitted: {}", path.display());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    file.take(MAX_TAIL_BYTES as u64).read_to_end(&mut bytes)?;
+    let mut reader = std::io::Cursor::new(bytes);
 
     let mut head: Vec<String> = Vec::new();
     let mut head_bytes = 0usize;
@@ -166,7 +213,16 @@ where
     F: FnMut(&Path, &str),
 {
     let mut rule_stack: Vec<(String, IgnoreRules)> = Vec::new();
-    let root_rules = IgnoreRules::load(root);
+    if !root.is_dir() {
+        return Ok(ScanStats {
+            directory_errors: 1,
+            ..Default::default()
+        });
+    }
+    if crate::is_symlink_path(root) {
+        return Err(io::Error::other("Linked scan root refused"));
+    }
+    let root_rules = IgnoreRules::load(root)?;
     if !root_rules.is_empty() {
         rule_stack.push((String::new(), root_rules));
     }
@@ -343,13 +399,16 @@ where
             continue;
         }
 
+        if path.to_str().is_none() {
+            return Err(io::Error::other("Non Unicode path"));
+        }
         let rel = relative_path(root, &path);
         if is_ignored_by_stack(rule_stack, &rel, is_dir) {
             continue;
         }
 
         if is_dir {
-            let nested_rules = IgnoreRules::load(&path);
+            let nested_rules = IgnoreRules::load(&path)?;
             let pushed = !nested_rules.is_empty();
             if pushed {
                 rule_stack.push((rel, nested_rules));

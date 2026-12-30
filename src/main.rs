@@ -36,10 +36,13 @@ impl<'a> Indexer<'a> {
     }
 
     fn add(&mut self, path: &str, content: &str) {
+        if self.errors != 0 {
+            return;
+        }
         match self.engine.add_document(path, content) {
             Ok(()) => {
                 self.documents += 1;
-                self.pending_bytes += content.len();
+                self.pending_bytes += content.len().max(1);
             }
             Err(e) => {
                 self.errors += 1;
@@ -52,15 +55,14 @@ impl<'a> Indexer<'a> {
     }
 
     fn flush(&mut self) {
-        if self.pending_bytes == 0 {
+        if self.errors != 0 || self.pending_bytes == 0 {
             return;
         }
         if let Err(e) = self.engine.commit() {
             self.errors += 1;
             eprintln!("[ERROR] Commit failed: {}", e);
+            return;
         }
-        // Reset even on failure, so one bad commit does not turn into an
-        // error for every following file.
         self.pending_bytes = 0;
     }
 
@@ -107,18 +109,14 @@ struct Session {
 }
 
 impl Session {
-    fn new() -> Self {
+    fn new() -> AppResult<Self> {
         let cfg = config::Config::default();
         let session = Self {
             scan_path: PathBuf::from(cfg.scan_path),
             storage_path: PathBuf::from(cfg.storage_path),
         };
-        if let Err(error) =
-            recover_interrupted_index_swap(&session.building_path(), &session.storage_path)
-        {
-            eprintln!("[ERROR] Could not recover previous index: {error}");
-        }
-        session
+        recover_interrupted_index_swap(&session.building_path(), &session.storage_path)?;
+        Ok(session)
     }
 
     /// Temporary location the new index is built in before it replaces the old one.
@@ -129,6 +127,9 @@ impl Session {
     }
 
     fn index(&self) -> AppResult<()> {
+        if is_symlink_path(&self.scan_path) {
+            return Err("Linked scan root refused".into());
+        }
         if !self.scan_path.is_dir() {
             return Err(format!("not a folder: {}", self.scan_path.display()).into());
         }
@@ -161,17 +162,20 @@ impl Session {
             )
             .into());
         }
-        if building.exists() {
-            if !building.is_dir() {
-                return Err(format!(
-                    "build path exists and is not a folder: {}",
-                    building.display()
-                )
-                .into());
-            }
-            fs::remove_dir_all(&building)?;
+        if self.storage_path.try_exists()? && !is_valid_index_dir(&self.storage_path) {
+            return Err(
+                "Unrecognized storage directory. Preserve it and use a clean working directory."
+                    .into(),
+            );
         }
-
+        let building = building.with_file_name(format!(
+            "storage_data.building-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&building)?;
         let mut engine = SearchEngine::new(&building, num_threads, memory_per_thread)?;
         let storage_name = self
             .storage_path
@@ -182,7 +186,14 @@ impl Session {
         let (files, documents, index_errors, scan_errors) = {
             let mut indexer = Indexer::new(&mut engine, commit_threshold);
             let excluded = [self.storage_path.as_path(), building.as_path()];
-            let prefixes = [backup_prefix.as_str()];
+            let root = self.scan_path.canonicalize()?;
+            if excluded
+                .iter()
+                .any(|p| p.canonicalize().is_ok_and(|p| root.starts_with(p)))
+            {
+                return Err("Cannot index storage".into());
+            }
+            let prefixes = [backup_prefix.as_str(), "storage_data.building"];
             let scan_stats = scanner::scan_directory_excluding(
                 &self.scan_path,
                 &excluded,
@@ -203,7 +214,7 @@ impl Session {
         drop(engine);
 
         if files == 0 {
-            fs::remove_dir_all(&building)?;
+            eprintln!("Unpublished build retained at {}", building.display());
             return Err(format!(
                 "no supported files found in {}; existing index left unchanged",
                 self.scan_path.display()
@@ -211,20 +222,32 @@ impl Session {
             .into());
         }
         if documents == 0 || index_errors > 0 {
-            let _ = fs::remove_dir_all(&building);
+            eprintln!("Unpublished build retained at {}", building.display());
             return Err(format!(
                 "indexing failed with {index_errors} index error(s) ({documents} documents written from {files} files); existing index left unchanged"
             )
             .into());
         }
-        if self.storage_path.exists() && scan_errors >= files {
-            let _ = fs::remove_dir_all(&building);
+        if scan_errors != 0 {
+            eprintln!("Unpublished build retained at {}", building.display());
             return Err(format!(
-                "mass read errors detected ({scan_errors} error(s) vs {files} indexed file(s)); existing index left unchanged"
+                "read errors detected ({scan_errors} error(s) vs {files} indexed file(s)); existing index left unchanged"
             )
             .into());
         }
 
+        if SearchEngine::open_for_search(&building)?
+            .reader
+            .searcher()
+            .num_docs()
+            != documents as u64
+        {
+            return Err("Incomplete index".into());
+        }
+        let mut marker = fs::File::create_new(building.join(".gistfind-owned"))?;
+        marker.write_all(b"GistFind-v1")?;
+        marker.sync_all()?;
+        drop(marker);
         replace_index_directory(&building, &self.storage_path)?;
 
         println!(
@@ -245,6 +268,12 @@ impl Session {
             )
             .into());
         }
+        if query.len() > 4096 {
+            return Err("Query too long (4096 bytes maximum)".into());
+        }
+        if is_symlink_path(&self.storage_path) {
+            return Err("Linked storage refused".into());
+        }
         let engine = match SearchEngine::open_for_search(&self.storage_path) {
             Ok(engine) => engine,
             Err(e) => {
@@ -263,6 +292,7 @@ impl Session {
         if results.is_empty() {
             println!("No matches found.");
         } else {
+            println!("Index snapshot. Rebuild after moving or editing files.");
             println!("Found files (top {}):", results.len());
             for (i, path) in results.iter().enumerate() {
                 println!("[{}] {}", i + 1, path);
@@ -301,20 +331,8 @@ fn user_friendly_index_error(error: &tantivy::TantivyError) -> &'static str {
     }
 }
 
-fn log_technical_error(context: &str, details: &str) {
-    let log_path = env::temp_dir().join("gistfind-diagnostics.log");
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let sanitized = details.replace("\\\\?\\", "");
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-    {
-        let _ = writeln!(file, "[{ts}] {context}: {sanitized}");
-    }
+fn log_technical_error(context: &str, _details: &str) {
+    eprintln!("Index operation failed ({context})");
 }
 
 fn is_symlink_path(path: &Path) -> bool {
@@ -336,15 +354,46 @@ fn is_symlink_path(path: &Path) -> bool {
 }
 
 fn is_valid_index_dir(path: &Path) -> bool {
-    path.is_dir()
-        && !is_symlink_path(path)
-        && path.join("meta.json").is_file()
-        && SearchEngine::open_for_search(path).is_ok()
+    if !path.is_dir()
+        || is_symlink_path(path)
+        || !path.join("meta.json").is_file()
+        || !path.join(".managed.json").is_file()
+    {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(e) = entry else { return false };
+        if !e.file_type().is_ok_and(|t| t.is_file()) || is_symlink_path(&e.path()) {
+            return false;
+        }
+        files.push(PathBuf::from(e.file_name()));
+    }
+    let Ok(engine) = SearchEngine::open_for_search(path) else {
+        return false;
+    };
+    let managed = engine.index.directory().list_managed_files();
+    engine.reader.searcher().num_docs() > 0
+        && files.iter().all(|name| match name.to_str() {
+            Some(".gistfind-owned") => {
+                fs::read(path.join(name)).is_ok_and(|bytes| bytes == b"GistFind-v1")
+            }
+            Some(".managed.json" | "meta.json" | ".tantivy-meta.lock" | ".tantivy-writer.lock") => {
+                true
+            }
+            _ => managed.contains(name),
+        })
 }
 
 /// Replaces the index while keeping a recoverable copy until installation succeeds.
 fn replace_index_directory(building: &Path, storage: &Path) -> io::Result<()> {
-    if !building.is_dir() || is_symlink_path(building) {
+    if !is_valid_index_dir(building)
+        || !fs::read(building.join(".gistfind-owned")).is_ok_and(|v| v == b"GistFind-v1")
+        || (storage.try_exists()? && !is_valid_index_dir(storage))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("new index path is not a directory: {}", building.display()),
@@ -359,8 +408,13 @@ fn replace_index_directory(building: &Path, storage: &Path) -> io::Result<()> {
             ),
         ));
     }
-    if !storage.exists() {
-        return fs::rename(building, storage);
+    if !storage.try_exists()? {
+        fs::rename(building, storage)?;
+        if !is_valid_index_dir(storage) {
+            fs::rename(storage, building)?;
+            return Err(io::Error::other("Installed index invalid"));
+        }
+        return Ok(());
     }
 
     let nonce = std::time::SystemTime::now()
@@ -371,6 +425,9 @@ fn replace_index_directory(building: &Path, storage: &Path) -> io::Result<()> {
     backup_name.push(format!(".previous-{}-{nonce}", std::process::id()));
     let backup = PathBuf::from(backup_name);
 
+    if backup.try_exists()? {
+        return Err(io::Error::other("Backup collision"));
+    }
     fs::rename(storage, &backup)?;
     if let Err(install_error) = fs::rename(building, storage) {
         return match fs::rename(&backup, storage) {
@@ -385,45 +442,24 @@ fn replace_index_directory(building: &Path, storage: &Path) -> io::Result<()> {
         };
     }
 
-    if let Err(error) = fs::remove_dir_all(&backup) {
-        eprintln!(
-            "[WARN] New index installed, but could not remove previous index at {}: {}",
-            backup.display(),
-            error
-        );
+    if !is_valid_index_dir(storage) {
+        fs::rename(storage, building)?;
+        fs::rename(backup, storage)?;
+        return Err(io::Error::other("Installed index invalid"));
     }
+    eprintln!("Previous index retained at {}", backup.display());
     Ok(())
 }
-
-/// Recovers a swap interrupted after the previous index was moved aside.
-fn recover_interrupted_index_swap(building: &Path, storage: &Path) -> io::Result<bool> {
-    if storage.exists() {
+fn recover_interrupted_index_swap(_building: &Path, storage: &Path) -> io::Result<bool> {
+    if is_symlink_path(storage) || storage.try_exists()? {
         return Ok(false);
     }
-
     let Some(backup) = latest_previous_index_path(storage)? else {
         return Ok(false);
     };
-
-    if building.exists() && is_valid_index_dir(building) {
-        // Promote the build directory only when it holds a valid Tantivy index.
-        fs::rename(building, storage)?;
-        if let Err(error) = fs::remove_dir_all(&backup) {
-            eprintln!(
-                "[WARN] New index recovered, but previous index remains at {}: {}",
-                backup.display(),
-                error
-            );
-        }
-    } else {
-        if building.exists() && building.is_dir() && !is_symlink_path(building) {
-            let _ = fs::remove_dir_all(building);
-        }
-        fs::rename(backup, storage)?;
-    }
+    fs::rename(backup, storage)?;
     Ok(true)
 }
-
 fn latest_previous_index_path(storage: &Path) -> io::Result<Option<PathBuf>> {
     let parent = storage
         .parent()
@@ -450,7 +486,11 @@ fn latest_previous_index_path(storage: &Path) -> io::Result<Option<PathBuf>> {
         else {
             continue;
         };
-        if entry.file_type()?.is_dir() {
+        if entry.file_type()?.is_dir()
+            && suffix.split_once('-').is_some_and(|(pid, stamp)| {
+                pid.parse::<u32>().is_ok() && stamp.parse::<u128>().is_ok()
+            })
+        {
             candidates.push((timestamp, entry.path()));
         }
     }
@@ -579,7 +619,18 @@ fn repl(session: &mut Session) -> AppResult<()> {
 
 fn main() -> AppResult<()> {
     let args: Vec<String> = env::args().collect();
-    let mut session = Session::new();
+    if is_symlink_path(Path::new(".gistfind.lock")) {
+        return Err("Linked lock refused".into());
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(".gistfind.lock")?;
+    lock.try_lock()
+        .map_err(|_| "Cannot lock index, another instance may be running")?;
+    let mut session = Session::new()?;
 
     // No arguments: interactive mode.
     if args.len() < 2 {
@@ -600,7 +651,7 @@ mod tests {
     use super::{recover_interrupted_index_swap, replace_index_directory};
 
     #[test]
-    fn failed_index_install_restores_previous_index() {
+    fn invalid_install_preserves_unrelated_directories() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -620,18 +671,14 @@ mod tests {
 
         fs::create_dir_all(&building).unwrap();
         fs::write(building.join("marker"), "new index").unwrap();
-        replace_index_directory(&building, &storage).unwrap();
-        assert_eq!(
-            fs::read_to_string(storage.join("marker")).unwrap(),
-            "new index"
-        );
-        assert!(!building.exists());
-
+        assert!(replace_index_directory(&building, &storage).is_err());
+        assert_eq!(fs::read(storage.join("marker")).unwrap(), b"old index");
+        assert_eq!(fs::read(building.join("marker")).unwrap(), b"new index");
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn interrupted_index_swap_recovers_new_or_previous_index() {
+    fn interrupted_swap_restores_verified_previous_index() {
         use super::SearchEngine;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -667,6 +714,13 @@ mod tests {
         assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
         assert!(storage.join("meta.json").is_file());
         assert!(!backup.exists());
+        assert_eq!(
+            SearchEngine::open_for_search(&storage)
+                .unwrap()
+                .search("previous", 1)
+                .unwrap(),
+            vec!["old.txt"]
+        );
 
         fs::remove_dir_all(&storage).unwrap();
         {
@@ -675,12 +729,12 @@ mod tests {
             engine.commit().unwrap();
             engine.finish_indexing().unwrap();
         }
-        // Incomplete building dir must be ignored/removed so backup is restored.
+        // A leftover build must be preserved and never used for recovery.
         fs::create_dir_all(&building).unwrap();
         fs::write(building.join("partial"), "broken").unwrap();
         assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
         assert!(storage.join("meta.json").is_file());
-        assert!(!building.exists());
+        assert!(building.join("partial").exists());
 
         fs::remove_dir_all(root).unwrap();
     }

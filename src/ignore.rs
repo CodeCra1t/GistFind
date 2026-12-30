@@ -29,87 +29,42 @@ pub struct IgnoreRules {
 
 impl IgnoreRules {
     /// Reads `.gistignore` from `root`. A missing file means no rules.
-    /// Symlinks/reparse points and unreadable files are reported and treated as no rules.
-    pub fn load(root: &Path) -> Self {
+    pub fn load(root: &Path) -> std::io::Result<Self> {
         let path = root.join(IGNORE_FILE_NAME);
+        let invalid = || {
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("Invalid or excessive rules in {}", path.display()),
+            )
+        };
         match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    eprintln!("[WARN] Ignoring {} because it is a symlink", path.display());
-                    return Self::default();
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                        eprintln!(
-                            "[WARN] Ignoring {} because it is a reparse point",
-                            path.display()
-                        );
-                        return Self::default();
-                    }
-                }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_file() || crate::is_symlink_path(&path) => return Err(invalid()),
+            _ => {}
+        }
+        let mut text = String::new();
+        crate::scanner::open_input(&path)?
+            .take(MAX_IGNORE_FILE_BYTES as u64 + 1)
+            .read_to_string(&mut text)?;
+        if text.len() > MAX_IGNORE_FILE_BYTES {
+            return Err(invalid());
+        }
+        let mut rules = Vec::new();
+        for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
-            Err(e) => {
-                eprintln!("[WARN] Can not inspect {}: {}", path.display(), e);
-                return Self::default();
+            if rules.len() >= MAX_IGNORE_RULES
+                || line.len() > MAX_IGNORE_RULE_BYTES
+                || line.contains(['\0', '\\'])
+            {
+                return Err(invalid());
             }
+            rules.push(Rule::parse(line).ok_or_else(invalid)?);
         }
-        let mut file = match fs::File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
-            Err(e) => {
-                eprintln!("[WARN] Can not read {}: {}", path.display(), e);
-                return Self::default();
-            }
-        };
-
-        let mut bytes = Vec::with_capacity(4096);
-        if let Err(e) = file
-            .by_ref()
-            .take((MAX_IGNORE_FILE_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-        {
-            eprintln!("[WARN] Can not read {}: {}", path.display(), e);
-            return Self::default();
-        }
-        if bytes.len() > MAX_IGNORE_FILE_BYTES {
-            eprintln!(
-                "[WARN] Ignoring {} because it exceeds the {} byte limit",
-                path.display(),
-                MAX_IGNORE_FILE_BYTES
-            );
-            return Self::default();
-        }
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("[WARN] Can not read {} as UTF-8: {}", path.display(), e);
-                return Self::default();
-            }
-        };
-
-        let mut valid_rules = text.lines().filter_map(Rule::parse);
-        let rules: Vec<Rule> = valid_rules.by_ref().take(MAX_IGNORE_RULES).collect();
-        if valid_rules.next().is_some() {
-            eprintln!(
-                "[WARN] Truncating {} to the first {} valid rules",
-                path.display(),
-                MAX_IGNORE_RULES
-            );
-        }
-        if !rules.is_empty() {
-            println!(
-                "Loaded {} ignore rules from {}",
-                rules.len(),
-                path.display()
-            );
-        }
-        Self { rules }
+        Ok(Self { rules })
     }
-
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
@@ -136,7 +91,7 @@ impl IgnoreRules {
                 continue;
             }
             let subject = if rule.anchored { &rel_cmp } else { &name_cmp };
-            if glob_match(rule.pattern.as_bytes(), subject.as_bytes()) {
+            if glob_match(&rule.pattern, subject) {
                 matched = Some(!rule.negated);
             }
         }
@@ -184,14 +139,13 @@ impl Rule {
     }
 }
 
-/// Glob matching on bytes:
-/// - `*` matches any run of characters except `/`
-/// - `?` matches one character except `/`
-/// - `**` matches any run of characters including `/`
-///
-/// Non-ASCII characters only match literally or through `**`, because `?`
-/// works on single bytes.
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+/// Wildcards count Unicode scalar values.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == text;
+    }
+    let pattern: Vec<_> = pattern.chars().collect();
+    let text: Vec<_> = text.chars().collect();
     let mut previous = vec![false; text.len() + 1];
     previous[0] = true;
     let mut pattern_pos = 0;
@@ -200,10 +154,9 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
         let mut current = vec![false; text.len() + 1];
         let token = pattern[pattern_pos];
 
-        if token == b'*' {
-            let is_double_star = pattern.get(pattern_pos + 1) == Some(&b'*');
-            let is_double_star_slash =
-                is_double_star && pattern.get(pattern_pos + 2) == Some(&b'/');
+        if token == '*' {
+            let is_double_star = pattern.get(pattern_pos + 1) == Some(&'*');
+            let is_double_star_slash = is_double_star && pattern.get(pattern_pos + 2) == Some(&'/');
             pattern_pos += if is_double_star_slash {
                 3
             } else if is_double_star {
@@ -219,23 +172,22 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
                 current[0] = previous[0];
                 for text_pos in 1..=text.len() {
                     current[text_pos] =
-                        previous[text_pos] || (seen_prev && text[text_pos - 1] == b'/');
+                        previous[text_pos] || (seen_prev && text[text_pos - 1] == '/');
                     seen_prev |= previous[text_pos];
                 }
             } else {
                 current[0] = previous[0];
                 for text_pos in 1..=text.len() {
                     current[text_pos] = previous[text_pos]
-                        || (current[text_pos - 1]
-                            && (is_double_star || text[text_pos - 1] != b'/'));
+                        || (current[text_pos - 1] && (is_double_star || text[text_pos - 1] != '/'));
                 }
             }
         } else {
             pattern_pos += 1;
             for text_pos in 1..=text.len() {
                 current[text_pos] = previous[text_pos - 1]
-                    && if token == b'?' {
-                        text[text_pos - 1] != b'/'
+                    && if token == '?' {
+                        text[text_pos - 1] != '/'
                     } else {
                         token == text[text_pos - 1]
                     };
@@ -253,9 +205,14 @@ mod tests {
     use super::glob_match;
 
     fn m(p: &str, t: &str) -> bool {
-        glob_match(p.as_bytes(), t.as_bytes())
+        glob_match(p, t)
     }
 
+    #[test]
+    fn unicode_question() {
+        assert!(m("?.txt", "я.txt"));
+        assert!(!m("?.txt", "яя.txt"))
+    }
     #[test]
     fn star_does_not_cross_slash() {
         assert!(m("*.log", "app.log"));
@@ -335,7 +292,7 @@ mod tests {
         .unwrap();
 
         let rules = super::IgnoreRules::load(&root);
-        assert!(!rules.is_ignored("a", false));
+        assert!(rules.is_err());
 
         fs::remove_dir_all(root).unwrap();
     }

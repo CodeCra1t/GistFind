@@ -22,6 +22,11 @@ impl SearchEngine {
         let dir = tantivy::directory::MmapDirectory::open(index_path)?;
         let index = Index::open(dir)?;
         let schema = index.schema();
+        if schema != build_schema().schema || !index.validate_checksum()?.is_empty() {
+            return Err(tantivy::TantivyError::InvalidArgument(
+                "Index checksum or schema mismatch".into(),
+            ));
+        }
         let path = schema.get_field("path")?;
         let content = schema.get_field("content")?;
         let fields = IndexFields {
@@ -78,7 +83,9 @@ impl SearchEngine {
                 .writer_with_num_threads(self.num_threads, self.memory_per_thread)?;
             self.writer = Some(writer);
         }
-        Ok(self.writer.as_mut().unwrap())
+        self.writer
+            .as_mut()
+            .ok_or_else(|| tantivy::TantivyError::InvalidArgument("Writer unavailable".into()))
     }
 
     pub fn add_document(&mut self, file_path: &str, content: &str) -> tantivy::Result<()> {
@@ -118,9 +125,11 @@ impl SearchEngine {
 
         // Lenient parsing: stray quotes, brackets or colons in a user query
         // must not turn into a hard error.
-        let (query, _parse_errors) = query_parser.parse_query_lenient(query_str);
+        let (query, errors) = query_parser.parse_query_lenient(query_str);
 
-        // Adaptive over-fetch: several chunks of one large file can match with
+        if !errors.is_empty() {
+            eprintln!("[WARN] Query parsed with corrections");
+        } // Adaptive over-fetch: several chunks of one large file can match with
         // higher scores than other files, so grow the TopDocs window up to a
         // bounded ceiling until `limit` distinct files are collected.
         let mut fetch_limit = limit.saturating_mul(20).max(200);

@@ -221,6 +221,10 @@ fn adv_search_parser_attacks() {
     let mut failures = Vec::new();
     for q in attacks {
         let (to, code, _out, err) = sb.run_timeout(&[q], None, Duration::from_secs(10));
+        if q.len() > 4096 {
+            assert!(!to && code == Some(1) && err.contains("Query too long"));
+            continue;
+        }
         if to || code != Some(0) {
             let label: String = q.chars().take(40).collect();
             failures.push(format!(

@@ -1,15 +1,15 @@
-
-#Build artifacts
-/target
-
-#Generated search index (regenerated from source files)
-/storage_data
-
-#Test data - not needed for other users
-/test_docs
+# Build output, generated indexes and local fixtures
+/target/
+storage_data/
+storage_data.building/
+storage_data.previous-*/
+storage_data.building-*/
+.gistfind.lock
+test_docs/
 test.py
-__pycache__
+__pycache__/
 *.pyc
 
-#Temporary logs
+# Local logs and patch exports
 log.txt
+*.patch

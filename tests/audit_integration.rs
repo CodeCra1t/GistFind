@@ -461,3 +461,70 @@ fn path_traversal_or_symlink_target_not_indexed() {
         );
     }
 }
+
+#[test]
+fn unrelated_storage_is_preserved() {
+    let w = TempWorkspace::new("foreign");
+    w.write_doc("a.txt", "alpha");
+    fs::create_dir(w.storage()).unwrap();
+    let p = w.storage().join("personal.txt");
+    fs::write(&p, "unchanged").unwrap();
+    assert!(!w.run(&["index"]).status.success());
+    assert_eq!(fs::read(p).unwrap(), b"unchanged");
+}
+#[test]
+fn unrelated_building_is_preserved() {
+    let w = TempWorkspace::new("foreignbuild");
+    w.write_doc("a.txt", "alpha");
+    fs::create_dir(w.building()).unwrap();
+    let p = w.building().join("personal.txt");
+    fs::write(&p, "unchanged").unwrap();
+    assert!(w.run(&["index"]).status.success());
+    assert_eq!(fs::read(p).unwrap(), b"unchanged");
+}
+#[test]
+fn invalid_nested_rules_preserve_index() {
+    let w = TempWorkspace::new("nestedinvalid");
+    w.write_doc("a.txt", "alpha");
+    assert!(w.run(&["index"]).status.success());
+    w.write_doc("nested/b.txt", "beta");
+    fs::write(w.docs().join("nested/.gistignore"), [255]).unwrap();
+    assert!(!w.run(&["index"]).status.success());
+    assert!(stdout_str(&w.run(&["alpha"])).contains("a.txt"));
+}
+#[test]
+fn rule_overflow_stops_scan() {
+    let w = TempWorkspace::new("overflow");
+    w.write_doc("a.txt", "alpha");
+    w.write_doc(".gistignore", &"skip\n".repeat(4097));
+    assert!(!w.run(&["index"]).status.success());
+    assert!(!w.storage().exists());
+}
+#[test]
+fn busy_index_refuses_second_writer() {
+    let w = TempWorkspace::new("busy");
+    let lock = fs::File::create(w.root.join(".gistfind.lock")).unwrap();
+    lock.lock().unwrap();
+    w.write_doc("a.txt", "alpha");
+    let out = w.run(&["index"]);
+    assert!(!out.status.success() && stderr_str(&out).contains("Cannot lock"));
+    assert!(!w.storage().exists());
+}
+#[test]
+fn oversized_rule_refused() {
+    let w = TempWorkspace::new("longrule");
+    w.write_doc("a.txt", "alpha");
+    w.write_doc(".gistignore", &"s".repeat(1025));
+    assert!(!w.run(&["index"]).status.success());
+}
+
+#[test]
+fn unrelated_file_inside_index_blocks_replacement() {
+    let w = TempWorkspace::new("mixed");
+    w.write_doc("a.txt", "alpha");
+    assert!(w.run(&["index"]).status.success());
+    let extra = w.storage().join("personal.txt");
+    fs::write(&extra, "keep").unwrap();
+    assert!(!w.run(&["index"]).status.success());
+    assert_eq!(fs::read(extra).unwrap(), b"keep");
+}
