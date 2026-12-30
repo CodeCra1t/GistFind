@@ -719,19 +719,22 @@ mod tests {
             vec!["old.txt"]
         );
 
-        fs::remove_dir_all(&storage).unwrap();
-        {
-            let mut engine = SearchEngine::new(&backup, 1, 15_000_000).unwrap();
-            engine.add_document("old.txt", "previous index").unwrap();
-            engine.commit().unwrap();
-            engine.finish_indexing().unwrap();
-        }
+        // Simulate another interruption after the verified index was moved aside.
+        fs::rename(&storage, &backup).unwrap();
+        fs::rename(&building, root.join("unused-build")).unwrap();
         // A leftover build must be preserved and never used for recovery.
         fs::create_dir_all(&building).unwrap();
         fs::write(building.join("partial"), "broken").unwrap();
         assert!(recover_interrupted_index_swap(&building, &storage).unwrap());
         assert!(storage.join("meta.json").is_file());
         assert!(building.join("partial").exists());
+        assert_eq!(
+            SearchEngine::open_for_search(&storage)
+                .unwrap()
+                .search("previous", 1)
+                .unwrap(),
+            vec!["old.txt"]
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
