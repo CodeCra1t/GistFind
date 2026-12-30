@@ -34,6 +34,7 @@ impl Sandbox {
         self.root.join("storage_data")
     }
 
+    #[cfg(windows)]
     fn building(&self) -> PathBuf {
         self.root.join("storage_data.building")
     }

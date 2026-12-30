@@ -303,19 +303,12 @@ fn is_excluded(path: &Path, excluded_canonical: &[std::path::PathBuf]) -> bool {
     false
 }
 
-fn is_reparse_point_or_symlink(path: &Path, file_type: &fs::FileType) -> bool {
-    if file_type.is_symlink() {
+fn is_reparse_point_or_symlink(_path: &Path, file_type: &fs::FileType) -> bool {
+    #[cfg(windows)]
+    if file_type.is_dir() && crate::is_symlink_path(_path) {
         return true;
     }
-    #[cfg(windows)]
-    if file_type.is_dir() {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        }
-    }
-    false
+    file_type.is_symlink()
 }
 
 /// Path of `path` relative to `root`, with `/` as separator on every platform.
