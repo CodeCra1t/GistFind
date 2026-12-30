@@ -1,124 +1,118 @@
 # GistFind
 
-Local full-text file search with Tantivy — written in Rust.
+GistFind is a local full-text search tool for Windows and Linux. If you remember a phrase from a file but forgot its name, search for the phrase to get up to 10 matching file paths, ranked by relevance.
 
-Find files by what's *inside* them, not just by their name. Fully offline, no cloud, no telemetry — your files never leave your machine.
+It indexes `.txt`, `.md`, `.rs`, `.json`, `.toml` and `.log` files. Indexing and search run offline.
 
-> **Status: Alpha (v0.2.8)** — core indexing and search pipeline is under test, but many planned features (PDF/DOCX support, background file watching, fuzzy search) are not implemented yet. Not ready for production use.
+[Download v0.2.8](https://github.com/CodeCra1t/GistFind/releases/tag/v0.2.8) · [Roadmap](#roadmap) · [Changelog](https://github.com/CodeCra1t/GistFind/releases) · [MIT license](LICENSE)
 
-## Why GistFind
+## Search a folder
 
-Ever had a file somewhere on your disk and couldn't remember its name or where you saved it — only that it *mentioned* something specific? Standard tools like Windows Search or `find` only match filenames. GistFind indexes the actual content of your files and lets you search by meaning, all locally.
+Download and extract the x86-64 archive for your platform. Open a terminal in a private, writable directory where you want to keep the index. If you extracted the program there, run `.\GistFind.exe` on Windows or `./GistFind` on Linux.
 
-## Current Features
-
-- Full-text indexing powered by [tantivy](https://github.com/quickwit-oss/tantivy) (a Rust-native search engine library)
-- Recursive directory scanning
-- Adaptive resource configuration — automatically detects available RAM and CPU threads to configure the indexing engine, so it runs efficiently on both low-end laptops and powerful desktops without manual tuning
-- Incremental commits during indexing to avoid data loss on large batches
-- Storage-efficient schema: file content is indexed with positions (enabling phrase search) but not stored raw, keeping the index size well below the size of the indexed text
-- Supported file types: `.txt`, `.md`, `.rs`, `.json`, `.toml`, `.log`
-
-## How It Works
-
-1. **Scan** — recursively walks a target directory
-2. **Extract** — reads supported text files
-3. **Index** — tokenizes content and builds a persistent tantivy index on disk
-4. **Search** — queries the index and returns matching file paths, ranked by relevance
-
-## Tech Stack
-
-- **Rust** (edition 2024)
-- [`tantivy`](https://crates.io/crates/tantivy) — full-text search engine
-- [`sysinfo`](https://crates.io/crates/sysinfo) — system resource detection for adaptive configuration
-
-## Getting Started
-
-### Prerequisites
-
-- Rust toolchain (install via [rustup](https://rustup.rs/))
-
-### Build
-
-```bash
-git clone https://github.com/CodeCra1t/GistFind
-cd gistfind
-cargo build --release
-```
-
-### Usage
-
-Run without arguments to start the interactive mode:
-
-```bash
-cargo run --release
-```
+At the GistFind prompt, choose a folder, build the index, then search. Replace the first path with an existing folder.
 
 ```text
-gistfind> index                  rebuild the index from the scan folder
-gistfind> scan "D:\Thesis"       change the scan folder (quotes allowed)
-gistfind> scan                   show the current scan folder
-gistfind> neural network         search the index
-gistfind> find index             search for the word "index" itself
-gistfind> quit
+scan "D:\Project Notes"
+index
+"connection timeout"
 ```
 
-The first word decides whether a line is a command (`index`, `scan`, `find`, `help`, `quit`).
-Anything else is a search query. The scan folder changed with `scan` lasts only for the current session.
+On Linux, the first command might be `scan "/home/alex/Project Notes"`. Double quotes around a search phrase keep the words together.
 
-### Ignoring files: `.gistignore`
+| At the prompt | What it does |
+| --- | --- |
+| `scan` | Show the folder selected for the next rebuild. |
+| `scan <folder>` | Select a folder for this session. The current index stays active until you run `index`. |
+| `index` | Rebuild the index from the selected folder and its subfolders. |
+| `timeout` | Search for a word. |
+| `find index` | Search for a word that would otherwise run a command. |
+| `help` / `quit` | Show commands or exit. |
 
-Put a file named `.gistignore` in the root of the folder you scan. The supported subset is shown below.
+**Results are a snapshot.** Rebuild after editing, moving or deleting files, or changing exclusion rules. Each new session starts with `./test_docs` selected. To rebuild a different folder, select it again first.
+
+### Run a single command
+
+From the same working directory, pass a query to search the existing index. The only special command in this mode is `index`, which rebuilds from `./test_docs`.
+
+```sh
+./GistFind timeout
+./GistFind index
+```
+
+On Windows, use `.\GistFind.exe` in place of `./GistFind`.
+
+## Exclude files before indexing
+
+Create a UTF-8 file named `.gistignore` in the folder you want to scan. For example, these rules skip dependency folders, the top-level drafts folder and log files except `keep.log`.
 
 ```text
-# comments and empty lines are skipped
-node_modules/        a folder with this name, anywhere below the root
-*.log                any file ending in .log
-/drafts              only the drafts folder in the root
-docs/private/**      everything under docs/private
-!keep.log            re-include a file excluded by an earlier rule
+# Put comments on separate lines.
+node_modules/
+/drafts/
+*.log
+!keep.log
 ```
 
-Ignored folders are not entered at all, so they cost no reading time. Nested .gistignore files apply within their directory.
+Nested rule files apply within their own folders. The last matching rule wins. GistFind skips excluded directories entirely, so a rule inside one cannot bring a file back.
 
-One-shot commands also work:
+- Use `/` as the path separator on every platform. A leading `/` anchors a pattern to the folder containing the rule file. A trailing `/` matches directories only.
+- `*` matches within a path component, `**` can span directories, and `?` matches one Unicode scalar value other than `/`. Matching ignores case on Windows.
+- Each rule file allows up to 1,000,000 bytes, 4,096 rules and 1,024 bytes per rule. Unreadable or invalid rule files stop the rebuild.
 
-```bash
-cargo run --release -- index
-cargo run --release -- <your search query>
-```
+## What gets indexed
 
-By default, GistFind scans `./test_docs` and stores its index in `./storage_data`. These paths are configured in `src/config.rs`.
-A new index is built next to the old one and replaces it only after a successful scan, so a failed scan never deletes the existing index.
+| Input | Limits in v0.2.8 |
+| --- | --- |
+| Ordinary text files | First 2 MB, up to 20,000 lines |
+| Files ending in lowercase `.log` | Up to 2 MB from each end, retaining up to 5,000 lines per end |
+| Individual lines | Up to 64 KiB of input per line |
+| Search queries | Up to 4,096 UTF-8 bytes |
+
+Text outside these limits may be missing from results. Invalid UTF-8 in documents is replaced. Extension matching is case-insensitive, but uppercase `.LOG` uses the ordinary text limits in this version.
+
+## Index storage and recovery
+
+GistFind keeps one index in `./storage_data` per working directory. Only one instance can use that directory at a time. Use separate working directories for independent indexes.
+
+A rebuild runs in a separate folder. If the scan reports errors or finds no supported files, the previous index stays in place. After a successful replacement, the old index remains in `storage_data.previous-*`. If the active directory is missing at startup, GistFind checks previous indexes for a valid backup. If the active index is corrupt, preserve it and rebuild in a clean working directory.
+
+**Protect the index like the source files.** Backups and unfinished builds can use disk space and retain data you later exclude. GistFind does not detect secrets automatically.
 
 ## Roadmap
 
-- [x] Fix silent error swallowing (errors are now logged and counted)
-- [ ] Byte-based adaptive commit thresholds (instead of a fixed file count)
-- [ ] Parallel directory scanning (`jwalk` + `rayon`)
-- [ ] PDF and DOCX text extraction
-- [ ] Background file watcher for incremental re-indexing (`notify` crate)
-- [ ] Fuzzy search for typo tolerance
-- [ ] Stemming and stop-word filtering
-- [ ] Local LLM-based query normalization for natural-language search
+Our goal is to help you find a file even when you remember only the idea behind a passage. Search should stay fast and private, with no internet connection or cloud account required.
 
-## License
+These are priorities and ideas for future releases. There are no fixed delivery dates.
 
-Licensed under the [MIT License](LICENSE).
+### Near-term priorities
 
-## Author
+- Speed up indexing and reduce memory use on large collections.
+- Update the index only for files that were added, changed or removed.
+- Watch folders for changes so search results stay current between manual rebuilds.
+- Improve ranking so the most useful matches appear first.
 
-Built solo by CodeCra1t, as a personal tool
+### More ways to find and read files
 
-## 0.2.8 storage and compatibility
+- Search inside PDF and DOCX documents.
+- Find matches even when a query contains a typo.
+- Preview matching passages with enough context to identify the right file.
+- Offer a desktop interface alongside the command line.
 
-Use Rust 1.89 or later for file locking. Run from a private working directory on a local filesystem.
-Only one CLI session may use a working directory at a time. Existing 0.2.7 indexes can be read and rebuilt.
-A rebuild keeps the previous index. Failed builds may also retain indexed data. Protect these directories like
-the source and review their disk usage. If the active directory is missing, startup checks previous indexes.
-A corrupt active index requires manual review. Move to a clean working directory to rebuild.
-Search results are snapshots. Rebuild after edits and moves. Queries over 4096 bytes are rejected.
-Logs sample up to 2 MB at each end. Other files use the first 2 MB. Lines retain at most 64 KiB.
-Invalid UTF-8 in documents can be replaced. There is no automatic secret detection.
-Ignore files require UTF-8, forward slashes, at most 1,000,000 bytes, 4096 rules and 1024 bytes per rule.
-A rule read failure or a reported scan error aborts publication. An empty scan retains the previous index.
+### Longer-term ideas
+
+- Explore on-device semantic search and local language models so you can ask questions in everyday language and find passages that use different words.
+- Let other applications search a local index through an API or the Model Context Protocol (MCP).
+
+## Build from source
+
+Use a current stable Rust toolchain. GistFind uses Rust 2024, [Tantivy](https://github.com/quickwit-oss/tantivy) for full-text search and [sysinfo](https://github.com/GuillaumeGomez/sysinfo) to size the index writer.
+
+```sh
+git clone --branch v0.2.8 https://github.com/CodeCra1t/GistFind.git
+cd GistFind
+cargo build --release --locked
+cargo test --locked
+```
+
+The executable is `target/release/GistFind` on Linux or `target\release\GistFind.exe` on Windows.
